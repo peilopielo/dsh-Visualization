@@ -155,6 +155,13 @@ git add -A; git commit -m "..."; git push
     `stream[].chunk.reason.kind === 'error'`, with the provider text in `failure.message`), and
     `sandbox/mode` / `permission/preset` / `plan/mode`. fold.cjs has a case per family — do not lump them together.
 
+12. **Finish notifications live on the host side**: `startNotifier()` in `fold.cjs`, started by `index.js` when the
+    plugin loads, independent of whether the panel is open. Every 2 seconds it scans root sessions (`listSessions(12)`,
+    last 6 hours only), continues decoding each log from its stored offset, and pops a toast on a new `turn/end`.
+    Child sessions (directory names without `session-`) are filtered out by `listSessions`, so subagents never spam.
+    The toast goes through PowerShell + WinRT with a NotifyIcon fallback; title and body travel as environment variables
+    to dodge Chinese quoting. Test knobs: `DSHVIZ_NOTIFY_DRYRUN=1`, `DSHVIZ_NOTIFY_MS`, `DSHVIZ_SESSIONS_ROOT`.
+
 ## 9. Wallpaper
 
 Lively is the only route: `wallpaper/lively/` + `lively-package.zip` (WebView2, full frame rate,

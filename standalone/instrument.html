@@ -239,6 +239,14 @@ body.compact .dash{grid-template-columns:1fr}
           <b class="chip" data-fs="0.88">紧凑</b><b class="chip" data-fs="1">标准</b><b class="chip" data-fs="1.15">大字</b></div>
         <div><b style="color:var(--ink)">主题</b>
           <b class="chip" data-theme="auto">跟随 DSH</b><b class="chip" data-theme="dark">深色</b><b class="chip" data-theme="light">浅色</b></div>
+        <div><b style="color:var(--ink)">完成通知</b>
+          <select id="notifySel" style="background:#1b1e23;color:var(--ink);border:1px solid rgba(190,200,215,.22);
+            font:10px ui-monospace,Consolas,monospace;padding:2px 5px;border-radius:3px;cursor:pointer">
+            <option value="all">全部会话</option>
+            <option value="other">仅其他会话</option>
+            <option value="off">关闭</option>
+          </select>
+          <b class="chip" id="notifyTest">测试</b></div>
         <div><b style="color:var(--ink)">布局</b>
           <b class="chip" data-lay="wide">标准</b><b class="chip" data-lay="compact">紧凑（隐藏右栏）</b></div>
         <div><b style="color:var(--ink)">导出</b>
@@ -415,6 +423,8 @@ body.compact .dash{grid-template-columns:1fr}
   var FS = 1;
   /* 轮次完成的表现形式：loop=循环涟漪 once=单次涟漪 badge=仅徽标 off=都不显示 */
   var TURNCFG = { mode: 'breathe', opts: ['breathe', 'loop', 'once', 'badge', 'off'] };
+  /* 会话完成通知：all=全部会话 other=只通知你没在看的 off=关 */
+  var NOTIFYCFG = { mode: 'all', opts: ['all', 'other', 'off'] };
   function scopeMinTurn() {
     var tl = M.turnsList || [];
     if (!SCOPE.turns || tl.length <= SCOPE.turns) return -Infinity;
@@ -533,6 +543,7 @@ body.compact .dash{grid-template-columns:1fr}
       fs: FS,
       theme: THEME_MODE,
       turnfx: TURNCFG.mode,
+      notify: NOTIFYCFG.mode,
       lay: document.body.classList.contains('compact') ? 'compact' : 'wide',
       filter: FILTER.log, fj: FILTER.jobs, ft: FILTER.tools
     };
@@ -586,6 +597,11 @@ body.compact .dash{grid-template-columns:1fr}
     if (typeof s.teamN === 'number' && TEAMC.opts.indexOf(s.teamN) >= 0) TEAMC.n = s.teamN;
     if (typeof s.fs === 'number' && s.fs > 0.5 && s.fs < 2) applyFs(s.fs);
     applyTheme(URL_THEME ? 'auto' : (s.theme === 'light' || s.theme === 'dark' ? s.theme : 'auto'));
+    if (typeof s.notify === 'string' && NOTIFYCFG.opts.indexOf(s.notify) >= 0) {
+      NOTIFYCFG.mode = s.notify;
+      var ns = $('notifySel');
+      if (ns) ns.value = s.notify;
+    }
     if (typeof s.turnfx === 'string' && TURNCFG.opts.indexOf(s.turnfx) >= 0) {
       TURNCFG.mode = s.turnfx;
       var ts = $('turnSel');
@@ -2343,6 +2359,33 @@ body.compact .dash{grid-template-columns:1fr}
       if (openPopup(e)) return;
       /* 浏览器里被拦：让 <a target="_blank"> 自己走；同时给个地址面板保底 */
       setTimeout(function () { if (!document.hidden) showUrlPanel() }, 900);
+    });
+  }
+
+  /* 完成通知：下拉存偏好；「测试」按钮让宿主立刻弹一条，便于确认系统通知可达 */
+  var notifySel = $('notifySel');
+  if (notifySel) {
+    notifySel.value = NOTIFYCFG.mode;
+    notifySel.addEventListener('change', function () {
+      var v = notifySel.value;
+      if (NOTIFYCFG.opts.indexOf(v) >= 0) NOTIFYCFG.mode = v;
+      savePrefs();
+    });
+  }
+  var notifyTest = $('notifyTest');
+  if (notifyTest) {
+    notifyTest.addEventListener('click', function () {
+      var old = notifyTest.textContent;
+      notifyTest.textContent = tr('发送中…');
+      fetch('notify-test', { cache: 'no-store' })
+        .then(function (r) { return r.json() })
+        .then(function (j) {
+          notifyTest.textContent = j && j.ok ? tr('已发送') : (j && j.platform !== 'win32' ? tr('仅 Windows') : tr('失败'));
+        })
+        .catch(function () { notifyTest.textContent = tr('失败') })
+        .then(function () {
+          setTimeout(function () { notifyTest.textContent = old }, 1800);
+        });
     });
   }
 

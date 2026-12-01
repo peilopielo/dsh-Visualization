@@ -115,6 +115,12 @@ git add -A; git commit -m "..."; git push
     `assistant/attempt`（失败看 `stream[].chunk.reason.kind === 'error'`，`failure.message` 是原文）、
     `sandbox/mode` / `permission/preset` / `plan/mode`。这些事件在 fold.cjs 里各自有 case，别按类型前缀糊一起处理。
 
+12. **完成通知在宿主侧轮询**：`fold.cjs` 里的 `startNotifier()`（由 `index.js` 在插件加载时启动，和面板开不开无关）。
+    每 2 秒扫一次所有根会话（`listSessions(12)`，只认最近 6 小时），从各自日志的"上次读完的偏移"继续解帧，看到新的 `turn/end` 就弹一条。
+    子会话（目录名不带 `session-`）天然被 `listSessions` 过滤掉，不会因为分队刷屏。
+    弹窗用 PowerShell 调 WinRT Toast，失败退化成 NotifyIcon 气泡；标题/正文走环境变量，避免中文引号转义。
+    测试开关：`DSHVIZ_NOTIFY_DRYRUN=1`（只计数不弹窗）、`DSHVIZ_NOTIFY_MS`（轮询间隔）、`DSHVIZ_SESSIONS_ROOT`（指向假会话目录）。
+
 ## 9. 壁纸
 
 只有 Lively 一条路：`wallpaper/lively/` + `lively-package.zip`（WebView2 满帧、鼠标可交互）。

@@ -239,6 +239,14 @@ body.compact .dash{grid-template-columns:1fr}
           <b class="chip" data-fs="0.88">紧凑</b><b class="chip" data-fs="1">标准</b><b class="chip" data-fs="1.15">大字</b></div>
         <div><b style="color:var(--ink)">主题</b>
           <b class="chip" data-theme="auto">跟随 DSH</b><b class="chip" data-theme="dark">深色</b><b class="chip" data-theme="light">浅色</b></div>
+        <div><b style="color:var(--ink)">完成通知</b>
+          <select id="notifySel" style="background:#1b1e23;color:var(--ink);border:1px solid rgba(190,200,215,.22);
+            font:10px ui-monospace,Consolas,monospace;padding:2px 5px;border-radius:3px;cursor:pointer">
+            <option value="all">全部会话</option>
+            <option value="other">仅其他会话</option>
+            <option value="off">关闭</option>
+          </select>
+          <b class="chip" id="notifyTest">测试</b></div>
         <div><b style="color:var(--ink)">布局</b>
           <b class="chip" data-lay="wide">标准</b><b class="chip" data-lay="compact">紧凑（隐藏右栏）</b></div>
         <div><b style="color:var(--ink)">导出</b>
@@ -405,6 +413,15 @@ window.__I18N.en = {
     '开启': 'on',
     '⇩ 压缩': '⇩ compact',
     '状态': 'state',
+    '完成通知': 'finish notice',
+    '全部会话': 'all sessions',
+    '仅其他会话': 'other sessions',
+    '关闭': 'off',
+    '测试': 'test',
+    '发送中…': 'sending…',
+    '已发送': 'sent',
+    '仅 Windows': 'Windows only',
+    '失败': 'failed',
   },
   rules: [
     [/^轮次 \/ (\d+)$/, 'Turns / $1'],
@@ -519,6 +536,15 @@ window.__I18N.ja = {
     '开启': 'オン',
     '⇩ 压缩': '⇩ 圧縮',
     '状态': '状態',
+    '完成通知': '完了通知',
+    '全部会话': 'すべてのセッション',
+    '仅其他会话': '他のセッションのみ',
+    '关闭': 'オフ',
+    '测试': 'テスト',
+    '发送中…': '送信中…',
+    '已发送': '送信しました',
+    '仅 Windows': 'Windows のみ',
+    '失败': '失敗',
   },
   rules: [
     [/^轮次 \/ (\d+)$/, 'ターン / $1'],
@@ -632,6 +658,15 @@ window.__I18N.ko = {
     '开启': '켜짐',
     '⇩ 压缩': '⇩ 압축',
     '状态': '상태',
+    '完成通知': '완료 알림',
+    '全部会话': '모든 세션',
+    '仅其他会话': '다른 세션만',
+    '关闭': '끄기',
+    '测试': '테스트',
+    '发送中…': '전송 중…',
+    '已发送': '전송됨',
+    '仅 Windows': 'Windows 전용',
+    '失败': '실패',
   },
   rules: [
     [/^轮次 \/ (\d+)$/, '턴 / $1'],
@@ -745,6 +780,15 @@ window.__I18N.ru = {
     '开启': 'вкл',
     '⇩ 压缩': '⇩ сжатие',
     '状态': 'состояние',
+    '完成通知': 'уведомление',
+    '全部会话': 'все сессии',
+    '仅其他会话': 'только другие',
+    '关闭': 'выкл',
+    '测试': 'тест',
+    '发送中…': 'отправка…',
+    '已发送': 'отправлено',
+    '仅 Windows': 'только Windows',
+    '失败': 'ошибка',
   },
   rules: [
     [/^轮次 \/ (\d+)$/, 'Ходы / $1'],
@@ -858,6 +902,15 @@ window.__I18N.hi = {
     '开启': 'चालू',
     '⇩ 压缩': '⇩ संपीड़न',
     '状态': 'स्थिति',
+    '完成通知': 'समाप्ति सूचना',
+    '全部会话': 'सभी सत्र',
+    '仅其他会话': 'केवल अन्य सत्र',
+    '关闭': 'बंद',
+    '测试': 'परीक्षण',
+    '发送中…': 'भेज रहे…',
+    '已发送': 'भेज दिया',
+    '仅 Windows': 'केवल Windows',
+    '失败': 'विफल',
   },
   rules: [
     [/^轮次 \/ (\d+)$/, 'टर्न / $1'],
@@ -978,6 +1031,8 @@ window.__I18N.hi = {
   var FS = 1;
   /* 轮次完成的表现形式：loop=循环涟漪 once=单次涟漪 badge=仅徽标 off=都不显示 */
   var TURNCFG = { mode: 'breathe', opts: ['breathe', 'loop', 'once', 'badge', 'off'] };
+  /* 会话完成通知：all=全部会话 other=只通知你没在看的 off=关 */
+  var NOTIFYCFG = { mode: 'all', opts: ['all', 'other', 'off'] };
   function scopeMinTurn() {
     var tl = M.turnsList || [];
     if (!SCOPE.turns || tl.length <= SCOPE.turns) return -Infinity;
@@ -1096,6 +1151,7 @@ window.__I18N.hi = {
       fs: FS,
       theme: THEME_MODE,
       turnfx: TURNCFG.mode,
+      notify: NOTIFYCFG.mode,
       lay: document.body.classList.contains('compact') ? 'compact' : 'wide',
       filter: FILTER.log, fj: FILTER.jobs, ft: FILTER.tools
     };
@@ -1149,6 +1205,11 @@ window.__I18N.hi = {
     if (typeof s.teamN === 'number' && TEAMC.opts.indexOf(s.teamN) >= 0) TEAMC.n = s.teamN;
     if (typeof s.fs === 'number' && s.fs > 0.5 && s.fs < 2) applyFs(s.fs);
     applyTheme(URL_THEME ? 'auto' : (s.theme === 'light' || s.theme === 'dark' ? s.theme : 'auto'));
+    if (typeof s.notify === 'string' && NOTIFYCFG.opts.indexOf(s.notify) >= 0) {
+      NOTIFYCFG.mode = s.notify;
+      var ns = $('notifySel');
+      if (ns) ns.value = s.notify;
+    }
     if (typeof s.turnfx === 'string' && TURNCFG.opts.indexOf(s.turnfx) >= 0) {
       TURNCFG.mode = s.turnfx;
       var ts = $('turnSel');
@@ -2906,6 +2967,33 @@ window.__I18N.hi = {
       if (openPopup(e)) return;
       /* 浏览器里被拦：让 <a target="_blank"> 自己走；同时给个地址面板保底 */
       setTimeout(function () { if (!document.hidden) showUrlPanel() }, 900);
+    });
+  }
+
+  /* 完成通知：下拉存偏好；「测试」按钮让宿主立刻弹一条，便于确认系统通知可达 */
+  var notifySel = $('notifySel');
+  if (notifySel) {
+    notifySel.value = NOTIFYCFG.mode;
+    notifySel.addEventListener('change', function () {
+      var v = notifySel.value;
+      if (NOTIFYCFG.opts.indexOf(v) >= 0) NOTIFYCFG.mode = v;
+      savePrefs();
+    });
+  }
+  var notifyTest = $('notifyTest');
+  if (notifyTest) {
+    notifyTest.addEventListener('click', function () {
+      var old = notifyTest.textContent;
+      notifyTest.textContent = tr('发送中…');
+      fetch('notify-test', { cache: 'no-store' })
+        .then(function (r) { return r.json() })
+        .then(function (j) {
+          notifyTest.textContent = j && j.ok ? tr('已发送') : (j && j.platform !== 'win32' ? tr('仅 Windows') : tr('失败'));
+        })
+        .catch(function () { notifyTest.textContent = tr('失败') })
+        .then(function () {
+          setTimeout(function () { notifyTest.textContent = old }, 1800);
+        });
     });
   }
 

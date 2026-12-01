@@ -1101,6 +1101,201 @@ function setPolicy(policy) {
    只转发到本进程的 handle()，所以壁纸永远访问同一个地址。 */
 let HELPER = null
 
+/* ---------------- 会话完成通知（Windows 右下角） ----------------
+   轮询所有根会话的日志尾部：看到新的 turn/end 就弹一条系统通知。
+   不依赖 Electron —— 用 PowerShell 调 WinRT Toast，失败退化成 NotifyIcon 气泡。 */
+const NOTIFY = { timer: null, seen: new Map(), titles: new Map(), started: false, sent: 0, lastAt: 0 }
+
+function readNotifyPrefs() {
+  try {
+    const o = JSON.parse(fs.readFileSync(PREFS_FILE, 'utf8'))
+    const v = o && o.notify
+    return (v === 'off' || v === 'other' || v === 'all') ? v : 'all'
+  } catch (e) { return 'all' }
+}
+
+/* 从某个会话日志的「上次读完的位置」接着读，返回新事件 */
+function notifyReadNew(id, file, st) {
+  const prev = NOTIFY.seen.get(id) || { off: 0, lastEnd: 0, turn: 0, startAt: 0, steps: 0, tools: 0 }
+  const size = st.size
+  let from = prev.off
+  if (!(from >= 0) || from > size) from = 0
+  if (size === from) return { events: [], prev }
+  const fd = fs.openSync(file, 'r')
+  const buf = Buffer.alloc(size - from)
+  try { fs.readSync(fd, buf, 0, buf.length, from) } catch (e) { }
+  fs.closeSync(fd)
+  const events = []
+  let consumed = from
+  let frames = []
+  try { frames = zstdFrames(buf) } catch (e) { frames = [] }
+  for (const fr of frames) {
+    const seg = buf.slice(fr.start, fr.end)
+    let txt = null
+    try { txt = zlib.zstdDecompressSync(seg).toString('utf8') } catch (e) { break } /* 尾帧没写完 */
+    consumed = from + fr.end
+    for (const line of txt.split('\n')) {
+      if (!line) continue
+      try { events.push(JSON.parse(line)) } catch (e) { }
+    }
+  }
+  return { events, prev, off: consumed }
+}
+
+/* PowerShell 脚本：优先 WinRT Toast，失败退 NotifyIcon 气泡；标题/正文走环境变量 */
+const PS_TOAST = `
+$ErrorActionPreference = 'Stop'
+try {
+  [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+  $tpl = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+  $x = $tpl.GetElementsByTagName('text')
+  $x.Item(0).AppendChild($tpl.CreateTextNode($env:DSHVIZ_TITLE)) | Out-Null
+  $x.Item(1).AppendChild($tpl.CreateTextNode($env:DSHVIZ_BODY)) | Out-Null
+  $n = [Windows.UI.Notifications.ToastNotification]::new($tpl)
+  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('dsh-visualization').Show($n)
+} catch {
+  Add-Type -AssemblyName System.Windows.Forms
+  Add-Type -AssemblyName System.Drawing
+  $ni = New-Object System.Windows.Forms.NotifyIcon
+  $ni.Icon = [System.Drawing.SystemIcons]::Information
+  $ni.Visible = $true
+  $ni.ShowBalloonTip(6000, $env:DSHVIZ_TITLE, $env:DSHVIZ_BODY, [System.Windows.Forms.ToolTipIcon]::Info)
+  Start-Sleep -Milliseconds 700
+  $ni.Visible = $false
+  $ni.Dispose()
+}
+`
+
+function toast(title, body) {
+  /* 测试用：只计数不弹窗 */
+  if (process.env.DSHVIZ_NOTIFY_DRYRUN) { NOTIFY.sent++; return true }
+  if (process.platform !== 'win32') return false
+  try {
+    const { spawn } = require('node:child_process')
+    const enc = Buffer.from(PS_TOAST, 'utf16le').toString('base64')
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', enc], {
+      windowsHide: true,
+      detached: false,
+      stdio: 'ignore',
+      env: Object.assign({}, process.env, {
+        DSHVIZ_TITLE: String(title || 'DSH'),
+        DSHVIZ_BODY: String(body || ''),
+      }),
+    })
+    child.on('error', () => { })
+    child.unref()
+    NOTIFY.sent++
+    return true
+  } catch (e) { return false }
+}
+
+/* 一轮：找出这 2 秒内结束的回合，合并成一条通知 */
+function notifierTick() {
+  if (!NOTIFY.started) return
+  const mode = readNotifyPrefs()
+  if (mode === 'off') return
+  let list = []
+  try { list = listSessions(12) } catch (e) { return }
+  const now = Date.now()
+  let cur = null
+  try { cur = pickSession() } catch (e) { cur = null }
+  const done = []
+
+  for (const s of list) {
+    if (!s || !s.id || !s.ws) continue
+    if (now - s.mtime > 6 * 3600 * 1000) continue
+    let file = null
+    try { file = logFileOf(path.join(SESSIONS_ROOT, s.ws, s.id)) } catch (e) { file = null }
+    if (!file) continue
+    let st = null
+    try { st = fs.statSync(file) } catch (e) { continue }
+    const prev = NOTIFY.seen.get(s.id)
+    /* 第一次见到：只记位置，不补历史通知 */
+    if (!prev) {
+      const r = notifyReadNew(s.id, file, st)
+      /* 建立基线时也扫一遍已有事件，把会话标题记下来 */
+      for (const ev of r.events) {
+        const d0 = ev.data || {}
+        if (ev.type === 'session/title' && d0.title) NOTIFY.titles.set(s.id, String(d0.title).slice(0, 60))
+      }
+      NOTIFY.seen.set(s.id, {
+        off: r.off !== undefined ? r.off : st.size,
+        lastEnd: (r.prev && r.prev.lastEnd) || 0,
+        turn: 0, startAt: 0, steps: 0, tools: 0, seeded: true,
+      })
+      continue
+    }
+    if (prev.off === st.size) continue
+    const r = notifyReadNew(s.id, file, st)
+    const acc = r.prev
+    NOTIFY.seen.set(s.id, {
+      off: r.off !== undefined ? r.off : prev.off,
+      lastEnd: acc.lastEnd, turn: acc.turn, startAt: acc.startAt,
+      steps: acc.steps, tools: acc.tools, seeded: true,
+    })
+    for (const ev of r.events) {
+      const d = ev.data || {}
+      if (ev.type === 'session/title' && d.title) NOTIFY.titles.set(s.id, String(d.title).slice(0, 60))
+      if (ev.type === 'turn/start') {
+        acc.turn = d.turn || acc.turn
+        acc.startAt = ev.time || 0
+        acc.steps = 0; acc.tools = 0
+      }
+      if (ev.type === 'step/start') acc.steps++
+      if (ev.type === 'tool/call') acc.tools++
+      if (ev.type === 'turn/end') {
+        const dur = acc.startAt ? Math.max(0, Math.round(((ev.time || 0) - acc.startAt) / 1000)) : 0
+        acc.lastEnd = ev.time || Date.now()
+        done.push({
+          id: s.id,
+          name: NOTIFY.titles.get(s.id) || (s.cwd ? String(s.cwd).split(/[\\/]/).pop() : '') || s.short || s.id.slice(0, 8),
+          turn: d.turn || acc.turn,
+          dur, steps: acc.steps, tools: acc.tools,
+          cur: !!(cur && cur.id === s.id),
+        })
+      }
+    }
+    NOTIFY.seen.set(s.id, {
+      off: r.off !== undefined ? r.off : prev.off,
+      lastEnd: acc.lastEnd, turn: acc.turn, startAt: acc.startAt,
+      steps: acc.steps, tools: acc.tools,
+    })
+  }
+
+  if (!done.length) return
+  const want = done.filter(function (x) { return mode === 'all' || !x.cur })
+  if (!want.length) return
+  if (Date.now() - NOTIFY.lastAt < 1500) return   /* 太密了就跳过这一批 */
+  NOTIFY.lastAt = Date.now()
+
+  let title, body
+  if (want.length === 1) {
+    const d = want[0]
+    title = '✓ ' + d.name
+    body = '第 ' + d.turn + ' 轮完成' + (d.dur ? ' · ' + d.dur + 's' : '') +
+      (d.steps ? ' · ' + d.steps + ' 步' : '') + (d.tools ? ' · ' + d.tools + ' 工具' : '')
+  } else {
+    title = '✓ ' + want.length + ' 个会话完成'
+    body = want.slice(0, 3).map(function (d) { return d.name }).join(' · ') +
+      (want.length > 3 ? ' 等' : '')
+  }
+  toast(title, body)
+}
+
+function startNotifier() {
+  if (NOTIFY.started) return NOTIFY
+  NOTIFY.started = true
+  try { notifierTick() } catch (e) { }        /* 第一次只建基线 */
+  const iv = Math.max(50, Number(process.env.DSHVIZ_NOTIFY_MS) || 2000)
+  NOTIFY.timer = setInterval(function () { try { notifierTick() } catch (e) { } }, iv)
+  if (NOTIFY.timer.unref) NOTIFY.timer.unref()
+  return NOTIFY
+}
+
+function notifyStats() {
+  return { started: NOTIFY.started, sent: NOTIFY.sent, watched: NOTIFY.seen.size, platform: process.platform }
+}
+
 function startHelper(preferredPort) {
   if (HELPER) return HELPER
   const http = require('node:http')
@@ -1213,6 +1408,17 @@ function handle(req, res) {
     let saved = null
     try { saved = JSON.parse(fs.readFileSync(PREFS_FILE, 'utf8')) } catch (e) { saved = null }
     json(saved || {})
+    return
+  }
+
+  /* 通知自检：立刻弹一条，方便确认系统通知是否可达 */
+  if (url === '/notify-test') {
+    const ok = toast('✓ dsh-visualization', '通知测试 · ' + new Date().toLocaleTimeString())
+    json({ ok, ...notifyStats() })
+    return
+  }
+  if (url === '/notify') {
+    json(notifyStats())
     return
   }
 
@@ -1370,6 +1576,7 @@ function handle(req, res) {
 }
 
 module.exports = {
+  startNotifier, notifyStats, notifierTick, readNotifyPrefs,
   handle, listSessions, pickSession, refresh, fold, makeFolder, childrenOf, followInfo, noteViewed, zstdFrames, unzstdAll,
   setOrigin, setPolicy, startHelper, helperPort, hasZstd: HAS_ZSTD,
 }

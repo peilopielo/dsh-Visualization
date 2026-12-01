@@ -52,4 +52,7 @@ export function apply(ctx, config = {}) {
     const port = config && config.wallpaperPort !== undefined ? Number(config.wallpaperPort) : 8799
     if (port > 0) ctx.effect(() => (core.startHelper(port), () => { }))
   } catch (e) { /* 端口被占之类的情况不影响主路由 */ }
+
+  /* 会话完成通知：宿主侧轮询所有会话日志，跟面板开不开无关 */
+  try { ctx.effect(() => (core.startNotifier(), () => { })) } catch (e) { /* 通知失败不影响插件 */ }
 }
