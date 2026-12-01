@@ -1226,6 +1226,16 @@ function notifierTick() {
       continue
     }
     if (prev.off === st.size) continue
+    if (prev.off > st.size) {
+      /* 文件变小了 = 被截断或换了文件：当作重新认识，不补发历史 */
+      const rr = notifyReadNew(s.id, file, st)
+      for (const ev of rr.events) {
+        const d1 = ev.data || {}
+        if (ev.type === 'session/title' && d1.title) NOTIFY.titles.set(s.id, String(d1.title).slice(0, 60))
+      }
+      NOTIFY.seen.set(s.id, { off: rr.off !== undefined ? rr.off : st.size, lastEnd: 0, turn: 0, startAt: 0, steps: 0, tools: 0 })
+      continue
+    }
     const r = notifyReadNew(s.id, file, st)
     const acc = r.prev
     NOTIFY.seen.set(s.id, {

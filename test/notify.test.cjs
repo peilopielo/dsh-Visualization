@@ -73,3 +73,37 @@ test('readNotifyPrefs：非法值回落 all', () => {
 
   fs.rmSync(tmp, { recursive: true, force: true })
 })
+
+test('日志被截断时重新建基线，不会把历史 turn/end 当成新的', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dshviz-trunc-'))
+  const home = path.join(tmp, 'home')
+  const root = path.join(tmp, 'sessions')
+  const sid = 'session-99999999-8888-7777-6666-555555555555'
+  const dir = path.join(root, '--tmp-ws2--', sid)
+  fs.mkdirSync(dir, { recursive: true })
+  const logFile = path.join(dir, 'session.v4.jsonl.zstd')
+  const frame = (events) => zlib.zstdCompressSync(Buffer.from(events.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8'))
+
+  fs.writeFileSync(logFile, Buffer.concat([
+    frame([{ type: 'session', time: 1, data: { id: sid } }]),
+    frame([{ type: 'turn/start', time: 3, data: { turn: 1 } }, { type: 'turn/end', time: 4, data: { turn: 1 } }]),
+  ]))
+
+  process.env.DSHVIZ_SESSIONS_ROOT = root
+  process.env.DSH_HOME = home
+  process.env.DSHVIZ_NOTIFY_DRYRUN = '1'
+  delete require.cache[require.resolve(path.join(__dirname, '..', 'fold.cjs'))]
+  const core = require(path.join(__dirname, '..', 'fold.cjs'))
+
+  core.startNotifier()
+  const sent0 = core.notifyStats().sent
+
+  /* 换成一个更短的文件（模拟截断/重建），里面只有旧的 turn/end */
+  fs.writeFileSync(logFile, frame([{ type: 'turn/start', time: 3, data: { turn: 1 } }, { type: 'turn/end', time: 4, data: { turn: 1 } }]))
+  await new Promise((r) => setTimeout(r, 2300))
+  core.notifierTick()
+  const sent1 = core.notifyStats().sent
+  assert.strictEqual(sent1, sent0, '截断后重读历史不应触发通知')
+
+  fs.rmSync(tmp, { recursive: true, force: true })
+})
