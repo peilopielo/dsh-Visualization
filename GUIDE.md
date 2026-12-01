@@ -199,3 +199,5 @@ lead          进行中     1
 | 导出 | 存成 PNG（当前环视图）/ 存成 JSON（完整状态） |
 
 这些设置和其它显示选项一起存在宿主侧，面板和壁纸共用。
+
+![设置](https://raw.githubusercontent.com/peilopielo/dsh-Visualization/main/assets/part-settings.png?v=3)

@@ -203,3 +203,5 @@ lead          активен   1
 | экспорт | PNG (текущие кольца) / JSON (полное состояние) |
 
 Эти значения хранятся на хосте вместе с остальными настройками отображения и общие для панели и обоев.
+
+![设置](https://raw.githubusercontent.com/peilopielo/dsh-Visualization/main/assets/part-settings.png?v=3)

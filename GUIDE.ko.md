@@ -197,3 +197,5 @@ lead          진행 중    1
 | 내보내기 | PNG(현재 링) / JSON(전체 상태) |
 
 다른 표시 설정과 함께 호스트에 저장되어 패널과 배경화면이 공유합니다.
+
+![设置](https://raw.githubusercontent.com/peilopielo/dsh-Visualization/main/assets/part-settings.png?v=3)

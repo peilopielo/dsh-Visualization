@@ -201,3 +201,5 @@ lead           सक्रिय    1
 | निर्यात | PNG (मौजूदा छल्ले) / JSON (पूरी स्थिति) |
 
 ये बाकी प्रदर्शन सेटिंग के साथ होस्ट पर रहते हैं और पैनल तथा वॉलपेपर दोनों साझा करते हैं।
+
+![设置](https://raw.githubusercontent.com/peilopielo/dsh-Visualization/main/assets/part-settings.png?v=3)

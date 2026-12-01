@@ -95,6 +95,25 @@ html,body{height:100%;overflow:hidden;background:var(--bg);color:var(--ink);
 .chip:hover{color:#fff;border-color:rgba(200,215,240,.5)}
 .chip.on{color:var(--ink);background:rgba(190,200,215,.13);border-color:rgba(200,215,240,.42);font-weight:600}
 
+  /* 设置抽屉：两栏网格，标签对齐、控件等高，分区划线 */
+  #cfgPanel{position:fixed;left:24px;bottom:96px;z-index:70;width:404px;padding:14px 16px 12px;box-sizing:border-box;
+    background:rgba(10,12,16,.96);border:1px solid rgba(190,200,215,.24);border-radius:8px;
+    box-shadow:0 18px 50px rgba(0,0,0,.66);font:10px/1.6 ui-monospace,Consolas,monospace;color:var(--mid)}
+  #cfgPanel .cfgsec{color:var(--dim);font-size:9px;letter-spacing:.22em;padding:10px 0 2px}
+  #cfgPanel .cfgsec:first-child{padding-top:2px}
+  #cfgPanel .cfgrow{display:grid;grid-template-columns:94px 1fr;gap:12px;align-items:center;padding:6px 0;border-bottom:1px solid var(--line2)}
+  #cfgPanel .cfgrow:last-child{border-bottom:0}
+  #cfgPanel .cfgrow:first-child{border-top:0}
+  #cfgPanel .cfglab{color:var(--mid);letter-spacing:.06em;white-space:nowrap}
+  #cfgPanel .cfgctl{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+  #cfgPanel .chip{height:22px;display:inline-flex;align-items:center;justify-content:center;
+    padding:0 10px;border-radius:4px;box-sizing:border-box;white-space:nowrap}
+  #cfgPanel select{height:22px;padding:0 8px;border-radius:4px;box-sizing:border-box;
+    background:rgba(190,200,215,.06);color:var(--ink);border:1px solid rgba(190,200,215,.22);
+    font:10px ui-monospace,Consolas,monospace;cursor:pointer}
+  #cfgPanel select:hover{border-color:rgba(200,215,240,.5)}
+  #cfgPanel select:focus{outline:none;border-color:rgba(200,215,240,.55)}
+
 /* 右栏 */
 body.compact .side{display:none}
 body.compact .dash{grid-template-columns:1fr}
@@ -232,25 +251,29 @@ body.compact .dash{grid-template-columns:1fr}
           <option value="off">不显示</option>
         </select>
       </div>
-      <div id="cfgPanel" style="display:none;position:fixed;left:24px;bottom:96px;z-index:70;width:420px;padding:10px 12px;box-shadow:0 12px 40px rgba(0,0,0,.6);
-        background:rgba(10,12,16,.96);border:1px solid rgba(190,200,215,.28);border-radius:4px;
-        font:10px/1.9 ui-monospace,Consolas,monospace;color:var(--mid)">
-        <div><b style="color:var(--ink)">字号</b>
-          <b class="chip" data-fs="0.88">紧凑</b><b class="chip" data-fs="1">标准</b><b class="chip" data-fs="1.15">大字</b></div>
-        <div><b style="color:var(--ink)">主题</b>
-          <b class="chip" data-theme="auto">跟随 DSH</b><b class="chip" data-theme="dark">深色</b><b class="chip" data-theme="light">浅色</b></div>
-        <div><b style="color:var(--ink)">完成通知</b>
-          <select id="notifySel" style="background:#1b1e23;color:var(--ink);border:1px solid rgba(190,200,215,.22);
-            font:10px ui-monospace,Consolas,monospace;padding:2px 5px;border-radius:3px;cursor:pointer">
+      <div id="cfgPanel" style="display:none">
+        <div class="cfgsec">外观</div>
+        <div class="cfgrow"><span class="cfglab">字号</span><div class="cfgctl">
+          <b class="chip" data-fs="0.88">紧凑</b><b class="chip" data-fs="1">标准</b><b class="chip" data-fs="1.15">大字</b>
+        </div></div>
+        <div class="cfgrow"><span class="cfglab">主题</span><div class="cfgctl">
+          <b class="chip" data-theme="auto">跟随 DSH</b><b class="chip" data-theme="dark">深色</b><b class="chip" data-theme="light">浅色</b>
+        </div></div>
+        <div class="cfgrow"><span class="cfglab">布局</span><div class="cfgctl">
+          <b class="chip" data-lay="wide">标准</b><b class="chip" data-lay="compact">紧凑（隐藏右栏）</b>
+        </div></div>
+        <div class="cfgsec">行为</div>
+        <div class="cfgrow"><span class="cfglab">完成通知</span><div class="cfgctl">
+          <select id="notifySel">
             <option value="all">全部会话</option>
             <option value="other">仅其他会话</option>
             <option value="off">关闭</option>
           </select>
-          <b class="chip" id="notifyTest">测试</b></div>
-        <div><b style="color:var(--ink)">布局</b>
-          <b class="chip" data-lay="wide">标准</b><b class="chip" data-lay="compact">紧凑（隐藏右栏）</b></div>
-        <div><b style="color:var(--ink)">导出</b>
-          <b class="chip" id="expPng">存成 PNG</b><b class="chip" id="expJson">存成 JSON</b></div>
+          <b class="chip" id="notifyTest">测试</b>
+        </div></div>
+        <div class="cfgrow"><span class="cfglab">导出</span><div class="cfgctl">
+          <b class="chip" id="expPng">存成 PNG</b><b class="chip" id="expJson">存成 JSON</b>
+        </div></div>
       </div>
 
       <div class="ctlrow">

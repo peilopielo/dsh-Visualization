@@ -201,3 +201,5 @@ lead          実行中     1
 | 書き出し | PNG（現在のリング）/ JSON（状態全体） |
 
 これらは他の表示設定とともにホスト側に保存され、パネルと壁紙で共有されます。
+
+![设置](https://raw.githubusercontent.com/peilopielo/dsh-Visualization/main/assets/part-settings.png?v=3)

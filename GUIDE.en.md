@@ -209,3 +209,5 @@ Click **⚙ settings** to open the drawer:
 | export | save PNG (current rings view) / save JSON (complete state) |
 
 These persist on the host side together with the other display prefs, shared by the panel and the wallpaper.
+
+![设置](https://raw.githubusercontent.com/peilopielo/dsh-Visualization/main/assets/part-settings.png?v=3)

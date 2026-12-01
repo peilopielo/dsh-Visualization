@@ -72,6 +72,8 @@ window.__I18N.en = {
     '已发送': 'sent',
     '仅 Windows': 'Windows only',
     '失败': 'failed',
+    '外观': 'look',
+    '行为': 'behaviour',
   },
   rules: [
     [/^轮次 \/ (\d+)$/, 'Turns / $1'],
