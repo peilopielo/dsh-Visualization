@@ -121,7 +121,22 @@ git add -A; git commit -m "..."; git push
     弹窗用 PowerShell 调 WinRT Toast，失败退化成 NotifyIcon 气泡；标题/正文走环境变量，避免中文引号转义。
     测试开关：`DSHVIZ_NOTIFY_DRYRUN=1`（只计数不弹窗）、`DSHVIZ_NOTIFY_MS`（轮询间隔）、`DSHVIZ_SESSIONS_ROOT`（指向假会话目录）。
 
-## 11.5 版本策略（2026-12 决定）
+## 9. 壁纸
+
+只有 Lively 一条路：`wallpaper/lively/` + `lively-package.zip`（WebView2 满帧、鼠标可交互）。
+
+> Wallpaper Engine 的整套实验（截图流水线、混合页、CEF 调试脚本）已移除：WE 的渲染器跑不动
+> 这个页面，只能截图近似（约 5 fps、不可交互），维护成本不值得。历史实现见 git 历史。
+
+## 10. 页面被覆盖后怎么救
+
+1. 先看 `instrument.bak.html` 和 `git status` / `git diff`
+2. 浏览器里还开着页面时，在控制台执行：
+   `fetch('/savehtml',{method:'POST',body:document.documentElement.outerHTML})`
+   → 宿主写出 `instrument.recovered.html`
+3. 重新补最后的改动，然后 `node build.cjs`
+
+## 11. 版本策略（2026-12 决定）
 
 **现在停在 0.1.x**，不急着发 1.0.0。理由：SemVer 里 `0.y.z` 表示"初始开发、不承诺兼容"，而当前还在快速加功能
 （模型跟踪、压缩、通知、设置面板都刚落地）。查到市场目录里 **72% 的插件也是 0.x**，0 开头不是"不成熟"的意思。
@@ -137,18 +152,3 @@ git add -A; git commit -m "..."; git push
 | 导出 JSON 结构 | 设置里"存成 JSON"那份 |
 
 注意：npm 版本号只能往上加，1.0.0 发出去就回不去；**不要在还打算大改接口的时候发**。
-
-## 9. 壁纸
-
-只有 Lively 一条路：`wallpaper/lively/` + `lively-package.zip`（WebView2 满帧、鼠标可交互）。
-
-> Wallpaper Engine 的整套实验（截图流水线、混合页、CEF 调试脚本）已移除：WE 的渲染器跑不动
-> 这个页面，只能截图近似（约 5 fps、不可交互），维护成本不值得。历史实现见 git 历史。
-
-## 10. 页面被覆盖后怎么救
-
-1. 先看 `instrument.bak.html` 和 `git status` / `git diff`
-2. 浏览器里还开着页面时，在控制台执行：
-   `fetch('/savehtml',{method:'POST',body:document.documentElement.outerHTML})`
-   → 宿主写出 `instrument.recovered.html`
-3. 重新补最后的改动，然后 `node build.cjs`

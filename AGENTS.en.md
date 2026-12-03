@@ -162,26 +162,6 @@ git add -A; git commit -m "..."; git push
     The toast goes through PowerShell + WinRT with a NotifyIcon fallback; title and body travel as environment variables
     to dodge Chinese quoting. Test knobs: `DSHVIZ_NOTIFY_DRYRUN=1`, `DSHVIZ_NOTIFY_MS`, `DSHVIZ_SESSIONS_ROOT`.
 
-## 11.5 Version policy (decided 2026-12)
-
-**Staying on 0.1.x** for now; no rush to 1.0.0. Under SemVer `0.y.z` means "initial development, no compatibility
-promise", and features are still landing fast (model tracking, compaction, notifications and the settings drawer are
-all recent). A catalog scan shows **72% of listed plugins are also 0.x** — a leading zero does not mean immature.
-
-Publish 1.0.0 once these **public interfaces are frozen and you are willing to promise that breaking them needs a major
-bump**:
-
-| Interface | Where |
-|---|---|
-| Plugin manifest | `package.json` `dsh` field + `cordis.patch.yml` |
-| Config keys | `wallpaperPort`, `allowRemote` |
-| HTTP endpoints | `/state` `/events` `/prefs` `/notify` `/notify-test` `/focus` `/select` `/calls` |
-| Prefs file keys | keys in `~/.dsh/dsh-visualization-prefs.json` |
-| Exported JSON shape | the "save JSON" payload |
-
-Note: npm versions only go up — 1.0.0 cannot be taken back, so do not publish it while large interface changes are
-still planned.
-
 ## 9. Wallpaper
 
 Lively is the only route: `wallpaper/lively/` + `lively-package.zip` (WebView2, full frame rate,
@@ -203,3 +183,22 @@ If `standalone/instrument.html` is ever clobbered:
 
 ---
 
+## 11. Version policy (decided 2026-12)
+
+**Staying on 0.1.x** for now; no rush to 1.0.0. Under SemVer `0.y.z` means "initial development, no compatibility
+promise", and features are still landing fast (model tracking, compaction, notifications and the settings drawer are
+all recent). A catalog scan shows **72% of listed plugins are also 0.x** — a leading zero does not mean immature.
+
+Publish 1.0.0 once these **public interfaces are frozen and you are willing to promise that breaking them needs a major
+bump**:
+
+| Interface | Where |
+|---|---|
+| Plugin manifest | `package.json` `dsh` field + `cordis.patch.yml` |
+| Config keys | `wallpaperPort`, `allowRemote` |
+| HTTP endpoints | `/state` `/events` `/prefs` `/notify` `/notify-test` `/focus` `/select` `/calls` |
+| Prefs file keys | keys in `~/.dsh/dsh-visualization-prefs.json` |
+| Exported JSON shape | the "save JSON" payload |
+
+Note: npm versions only go up — 1.0.0 cannot be taken back, so do not publish it while large interface changes are
+still planned.
