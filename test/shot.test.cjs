@@ -23,6 +23,20 @@ function mkdir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
 }
 
+/* 测试自己的清理：Windows 上浏览器/杀毒软件可能短暂占用目录，给足重试，
+   实在删不掉只告警，不掩盖用例本身的断言结果。 */
+function rmDir(dir) {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  } catch (e) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true })
+    } catch (e2) {
+      console.warn('[shot.test] 临时目录清理失败（测试清理阶段）：' + dir + ' · ' + e2.message)
+    }
+  }
+}
+
 test('isSafeTempProfile：只接受系统临时目录下的 dsh-shot-*', () => {
   const ok = mkdir('dsh-shot-')
   const wrongPrefix = mkdir('dsh-other-')
@@ -35,8 +49,8 @@ test('isSafeTempProfile：只接受系统临时目录下的 dsh-shot-*', () => {
     /* ../ 逃出临时目录后也不应通过 */
     assert.strictEqual(isSafeTempProfile(path.join(REAL_TMP, 'dsh-shot-x', '..', '..')), false)
   } finally {
-    fs.rmSync(ok, { recursive: true, force: true })
-    fs.rmSync(wrongPrefix, { recursive: true, force: true })
+    rmDir(ok)
+    rmDir(wrongPrefix)
   }
 })
 
@@ -76,7 +90,7 @@ test('外部传入的 profile 不会被删除（即使路径看起来合法）',
     assert.ok(fs.existsSync(sentinel), '外部 profile 里的文件必须保留')
   } finally {
     if (page) { try { await page.close() } catch (e) { } }
-    fs.rmSync(external, { recursive: true, force: true })
+    rmDir(external)
   }
 })
 
@@ -117,7 +131,10 @@ test('清理失败时明确报告，不静默假成功', { skip: process.platfor
     holder.kill()
     await Promise.race([new Promise((res) => holder.once('exit', res)), sleep(2000)])
     for (let i = 0; i < 10; i++) {
-      try { fs.rmSync(page.profile, { recursive: true, force: true }); break } catch (e) { await sleep(150) }
+      try {
+        fs.rmSync(page.profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 })
+        break
+      } catch (e) { await sleep(150) }
     }
   }
 })
