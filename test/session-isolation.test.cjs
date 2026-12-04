@@ -17,7 +17,8 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const zlib = require('node:zlib')
-const http = require('node:http')
+const crypto = require('node:crypto')
+const { Writable } = require('node:stream')
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dshviz-iso-'))
 const SESSIONS_ROOT = path.join(ROOT, 'sessions')
@@ -114,48 +115,64 @@ test.after(function () {
   try { fs.rmSync(ROOT, { recursive: true, force: true }) } catch (e) { }
 })
 
-/* 起一个真实 HTTP 服务来测 SSE（handle 内部含 gzip/流式逻辑，直接走网络更可信） */
-function startHandleServer() {
-  return new Promise(function (resolve, reject) {
-    const server = http.createServer(function (req, res) { core.handle(req, res) })
-    server.on('error', reject)
-    server.listen(0, '127.0.0.1', function () {
-      resolve({ server: server, port: server.address().port })
-    })
-  })
-}
-
-/* 读 /events 的第一条 data（跳过开头的 retry 注释块） */
-function firstSse(port, urlPath) {
+/* 进程内驱动 handle() 的 SSE 流：不建真实网络连接，可验证 identity 与 gzip 两种编码。
+   Host 测试必须离线可跑；真实 HTTP 集成放在 test/http.test.cjs。 */
+function firstSseInProcess(urlPath, useGzip) {
   return new Promise(function (resolve, reject) {
     let settled = false
-    const finish = function (fn, v) {
+    let text = ''
+    let closeHandler = null
+    let gunzip = null
+
+    function finish(err, value) {
       if (settled) return
       settled = true
-      clearTimeout(timer)
-      fn(v)
-    }
-    const req = http.get({
-      host: '127.0.0.1', port: port, path: urlPath,
-      headers: { 'accept-encoding': 'identity' }
-    }, function (res) {
-      let buf = ''
-      res.setEncoding('utf8')
-      res.on('data', function (chunk) {
-        buf += chunk
-        const m = /(?:^|\n)data: ([^\n]*)\n\n/.exec(buf)
-        if (!m) return
-        req.destroy()
-        try { finish(resolve, JSON.parse(m[1])) } catch (e) { finish(reject, e) }
+      /* 首帧可能在 handle() 同步返回前就写出；延后一拍，等它注册好 close 回调、清掉定时器 */
+      setImmediate(function () {
+        clearTimeout(timer)
+        try { if (gunzip) gunzip.destroy() } catch (e) { }
+        try { if (closeHandler) closeHandler() } catch (e) { }
+        try { res.destroy() } catch (e) { }
+        if (err) reject(err); else resolve(value)
       })
-      res.on('error', function (e) { finish(reject, e) })
+    }
+
+    function parse(s) {
+      text += s
+      const m = /(?:^|\n)data: ([^\n]*)\n\n/.exec(text)
+      if (!m) return
+      try { finish(null, JSON.parse(m[1])) } catch (e) { finish(e) }
+    }
+
+    const sink = new Writable({
+      write: function (chunk, enc, cb) {
+        const b = Buffer.from(chunk)
+        if (gunzip) gunzip.write(b)
+        else parse(b.toString('utf8'))
+        cb()
+      }
     })
-    req.on('error', function (e) { finish(reject, e) })
+    const res = Object.assign(sink, {
+      writeHead: function (code, headers) { res.statusCode = code; res.headers = headers }
+    })
+    if (useGzip) {
+      gunzip = zlib.createGunzip()
+      gunzip.on('data', function (d) { parse(d.toString('utf8')) })
+      gunzip.on('error', function (e) { finish(e) })
+    }
+    const req = {
+      url: urlPath,
+      method: 'GET',
+      headers: { 'accept-encoding': useGzip ? 'gzip' : 'identity' },
+      socket: { remoteAddress: '127.0.0.1' },
+      on: function (ev, fn) { if (ev === 'close') closeHandler = fn }
+    }
     const timer = setTimeout(function () {
-      req.destroy()
-      finish(reject, new Error('SSE 首帧超时：' + urlPath))
-    }, 5000)
+      finish(new Error('进程内 SSE 首帧超时：' + urlPath))
+    }, 3000)
     if (timer.unref) timer.unref()
+
+    try { core.handle(req, res) } catch (e) { finish(e) }
   })
 }
 
@@ -273,19 +290,24 @@ test('重放不污染实时会话缓存', async function () {
   assert.ok(liveBefore.state, '重放前应有实时状态')
   const liveTurn = liveBefore.state.turn
 
-  const started = await callHandle('/replay?action=start&mode=seq&step=20')
-  assert.strictEqual(started.status, 200)
-  assert.strictEqual(started.body.ok, true, '重放应能启动：' + JSON.stringify(started.body))
-  assert.strictEqual(started.body.replay.on, true)
+  try {
+    const started = await callHandle('/replay?action=start&mode=seq&step=20')
+    assert.strictEqual(started.status, 200)
+    assert.strictEqual(started.body.ok, true, '重放应能启动：' + JSON.stringify(started.body))
+    assert.strictEqual(started.body.replay.on, true)
 
-  await sleep(80)
-  const rp = core.refresh(false, A)
-  assert.ok(rp.state, '重放中应有状态')
-  assert.notStrictEqual(rp.state, liveBefore.state, '重放状态应是另一份对象')
-  assert.ok(rp.state.bridge.events <= liveBefore.state.bridge.events, '重放只喂虚拟时间之前的事件')
-  const during = core.sessionCacheStats().filter(function (s) { return s.id === A })[0]
-  assert.ok(during && during.hasReplay, '重放结果应保存在 entry.replay')
-  assert.ok(during.hasState, '实时缓存应同时保留')
+    await sleep(80)
+    const rp = core.refresh(false, A)
+    assert.ok(rp.state, '重放中应有状态')
+    assert.notStrictEqual(rp.state, liveBefore.state, '重放状态应是另一份对象')
+    assert.ok(rp.state.bridge.events <= liveBefore.state.bridge.events, '重放只喂虚拟时间之前的事件')
+    const during = core.sessionCacheStats().filter(function (s) { return s.id === A })[0]
+    assert.ok(during && during.hasReplay, '重放结果应保存在 entry.replay')
+    assert.ok(during.hasState, '实时缓存应同时保留')
+  } finally {
+    /* 断言失败也必须停止重放，避免污染后续用例 */
+    await callHandle('/replay?action=stop')
+  }
 
   const stopped = await callHandle('/replay?action=stop')
   assert.strictEqual(stopped.body.replay.on, false)
@@ -321,37 +343,39 @@ test('重放只作用于目标会话：refresh、stateBody、SSE 对 B 保持实
   const liveBStats = JSON.stringify(liveB.state.toolStats)
   const liveBTurn = liveB.state.turn
 
-  const started = await callHandle('/replay?action=start&mode=seq&step=30')
-  assert.strictEqual(started.body.replay.on, true)
-  await sleep(40)
-
-  /* refresh(B) 不能被 A 的重放替换 */
-  const bDuring = core.refresh(false, B)
-  assert.strictEqual(bDuring.state, liveB.state, 'refresh(B) 应命中自己的实时缓存')
-  assert.strictEqual(JSON.stringify(bDuring.state.toolStats), liveBStats)
-
-  /* /state：B 无重放信息，A 有 */
-  const rb = await callHandle('/state?session=' + B)
-  assert.strictEqual(rb.body.session.id, B)
-  assert.strictEqual(rb.body.replay.on, false, 'B 的 /state 不应带重放信息')
-  assert.strictEqual(rb.body.turn, liveBTurn)
-  const ra = await callHandle('/state?session=' + A)
-  assert.strictEqual(ra.body.replay.on, true, 'A 的 /state 应处于重放')
-
-  /* SSE：同一套判断 */
-  const srv = await startHandleServer()
   try {
-    const evB = await firstSse(srv.port, '/events?session=' + B)
+    const started = await callHandle('/replay?action=start&mode=seq&step=30')
+    assert.strictEqual(started.body.replay.on, true)
+    await sleep(40)
+
+    /* refresh(B) 不能被 A 的重放替换 */
+    const bDuring = core.refresh(false, B)
+    assert.strictEqual(bDuring.state, liveB.state, 'refresh(B) 应命中自己的实时缓存')
+    assert.strictEqual(JSON.stringify(bDuring.state.toolStats), liveBStats)
+
+    /* /state：B 无重放信息，A 有 */
+    const rb = await callHandle('/state?session=' + B)
+    assert.strictEqual(rb.body.session.id, B)
+    assert.strictEqual(rb.body.replay.on, false, 'B 的 /state 不应带重放信息')
+    assert.strictEqual(rb.body.turn, liveBTurn)
+    const ra = await callHandle('/state?session=' + A)
+    assert.strictEqual(ra.body.replay.on, true, 'A 的 /state 应处于重放')
+
+    /* SSE：进程内模拟流，identity 与 gzip 都验 */
+    const evB = await firstSseInProcess('/events?session=' + B, false)
     assert.strictEqual(evB.session.id, B)
     assert.strictEqual(evB.replay.on, false, 'B 的 SSE 不应带重放信息')
     assert.strictEqual(evB.turn, liveBTurn)
-    const evA = await firstSse(srv.port, '/events?session=' + A)
-    assert.strictEqual(evA.replay.on, true, 'A 的 SSE 应处于重放')
+
+    const evBgz = await firstSseInProcess('/events?session=' + B, true)
+    assert.strictEqual(evBgz.session.id, B)
+    assert.strictEqual(evBgz.replay.on, false, 'B 的 gzip SSE 也应保持实时')
+
+    const evAgz = await firstSseInProcess('/events?session=' + A, true)
+    assert.strictEqual(evAgz.replay.on, true, 'A 的 gzip SSE 应处于重放')
   } finally {
-    try { srv.server.closeAllConnections() } catch (e) { }
-    await new Promise(function (r) { srv.server.close(r) })
+    await callHandle('/replay?action=stop')
   }
-  await callHandle('/replay?action=stop')
 })
 
 test('日志重写但帧数不变：必须重新折叠', function () {
@@ -376,14 +400,17 @@ test('重放期间日志重写：停止后实时折叠器必须失效', async fu
   assert.strictEqual(liveBefore.state.turn, 21, '前提：A 当前是第 21 轮')
   const liveState = liveBefore.state        /* 捕获状态对象本身：槽位对象的 .state 会被替换 */
 
-  await callHandle('/replay?action=start&mode=seq&step=30')
-  await sleep(40)
+  try {
+    await callHandle('/replay?action=start&mode=seq&step=30')
+    await sleep(40)
 
-  writeSession(A, simpleLog(A, 31, 'present'))   /* 重放期间整份重写（帧数仍为 1） */
-  await callHandle('/state?session=' + A)         /* 让重放侧读到重写 */
-  await sleep(20)
+    writeSession(A, simpleLog(A, 31, 'present'))   /* 重放期间整份重写（帧数仍为 1） */
+    await callHandle('/state?session=' + A)         /* 让重放侧读到重写 */
+    await sleep(20)
+  } finally {
+    await callHandle('/replay?action=stop')
+  }
 
-  await callHandle('/replay?action=stop')
   const after = core.refresh(false, A)
   assert.strictEqual(after.state.turn, 31, '停止重放后应基于重写后的日志重建')
   assert.strictEqual(after.state.toolStats[0].name, 'present')
@@ -421,6 +448,59 @@ test('/calls 使用宿主解析的会话身份，不依赖事件里的 id 格式
   const r = await callHandle('/calls?tool=read&limit=5')
   assert.strictEqual(r.body.calls.length, 1, '/calls 应能找到这个会话的工具调用')
   assert.strictEqual(r.body.calls[0].turn, 1)
+})
+
+test('读取失败保持旧事件缓存不变，恢复后不重复计数', function () {
+  const G = 'session-99999999-0000-0000-0000-000000000006'
+  const t = Date.now() - 60000
+  writeSession(G, [
+    ev('session', t, { id: G, cwd: 'D:\\iso', agentPreset: 'standard', delegationDepth: 0 }),
+    ev('turn/start', t + 1, { turn: 1 }),
+  ])
+
+  const first = core.refresh(true, G)
+  assert.strictEqual(first.state.turn, 1)
+  assert.strictEqual(first.state.turnOpen, true)
+  let stat = core.sessionCacheStats().filter(function (s) { return s.id === G })[0]
+  const snapshot = { events: stat.events, frames: stat.frames, off: stat.off, sig: stat.sig }
+  assert.strictEqual(snapshot.events, 2)
+  assert.strictEqual(snapshot.frames, 1)
+
+  /* 追加一个压缩后仍 >50KB 的帧：总事件数只有 3（<5），触发「正在写入」保护 */
+  const blob = crypto.randomBytes(60000).toString('base64')
+  appendSession(G, [ev('tool/call', Date.now(), {
+    name: 'pad', callId: 'pad-1', arguments: JSON.stringify({ blob: blob }), turn: 1, step: 1
+  })])
+
+  const f1 = core.refresh(true, G)
+  assert.ok(f1.error, '应报「会话日志正在写入」：' + JSON.stringify(f1.error))
+  stat = core.sessionCacheStats().filter(function (s) { return s.id === G })[0]
+  assert.deepStrictEqual(
+    { events: stat.events, frames: stat.frames, off: stat.off, sig: stat.sig },
+    snapshot, '第一次失败不得改动旧事件列表 / 帧数 / 偏移 / 指纹')
+
+  const f2 = core.refresh(true, G)
+  assert.ok(f2.error, '重复读取仍应失败')
+  stat = core.sessionCacheStats().filter(function (s) { return s.id === G })[0]
+  assert.deepStrictEqual(
+    { events: stat.events, frames: stat.frames, off: stat.off, sig: stat.sig },
+    snapshot, '重复失败也不得改动旧事件缓存')
+
+  /* 日志恢复：再追加 3 条，总数 >=5，应该一次性成功且不重复计数 */
+  appendSession(G, [
+    ev('step/start', Date.now(), { turn: 1, step: 1 }),
+    ev('tool/result', Date.now() + 1, {
+      name: 'pad', message: { source: { callId: 'pad-1' }, isError: false }, turn: 1, step: 1
+    }),
+    ev('turn/end', Date.now() + 2, { turn: 1, reason: 'done' }),
+  ])
+
+  const ok = core.refresh(true, G)
+  assert.strictEqual(ok.state.turnOpen, false)
+  assert.strictEqual(ok.state.toolCount, 1, '恢复后工具调用不应重复计数')
+  assert.strictEqual(ok.state.toolStats[0].count, 1)
+  stat = core.sessionCacheStats().filter(function (s) { return s.id === G })[0]
+  assert.strictEqual(stat.events, 6, '2 条旧事件 + 1 条大事件 + 3 条恢复事件，且不得重复')
 })
 
 test('缓存容量参数校验与确定性 LRU 淘汰', function () {

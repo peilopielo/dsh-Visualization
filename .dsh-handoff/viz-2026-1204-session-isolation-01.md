@@ -188,3 +188,52 @@
 ## 本轮新增风险
 
 - 追加检测会对已消费前缀做 SHA1 校验；大日志每次变化会多一次与文件前缀等长的哈希（14MB 约 10ms 量级），换来「帧数不变的重写」也能被识别。若后续觉得开销明显，可改为分块指纹，但不要再退回只比帧数。
+
+---
+
+# 返工记录（第 2 次，2026-12-05）
+
+原提交：`33fa296`。本轮只处理两项：`loadSessionEvents` 提交原子性、测试隔离与离线 SSE。
+
+## 1. `loadSessionEvents` 原子提交
+
+**问题**：追加路径此前直接 `list = E.list` 再 `list.push(...)`，解析出的事件在校验抛错前就进了旧列表；重复失败会把同一批新事件越积越多（偏移/指纹未变），日志恢复后统计重复。
+
+**修改**：
+
+- 新事件一律先解到临时数组 `fresh`；校验（日志为空 / 大文件写入中）通过前不碰 `E.list`、`E.frames`、`E.off`、`E.sig`。
+- 校验通过后才提交：追加分支只把 `fresh` 逐条 push 进旧列表（不复制完整历史，保持增量性能）；整份重读分支用新数组替换。
+- 失败路径不产生任何缓存写；重复读取仍会重试并保持错误，日志恢复后一次性成功。
+- `wholeRead` 兜底路径同样先校验再替换；保留旧 key，下次强制整份重读。
+- `sessionCacheStats()` 增加 `off` / `sig`，便于测试断言失败时偏移与指纹未被改动。
+
+**回归**：`读取失败保持旧事件缓存不变，恢复后不重复计数`
+（2 条旧事件 + 1 个压缩后 >50KB 的事件 → 触发「正在写入」；连续两次失败后 `events/frames/off/sig` 与失败前完全一致；再追加 3 条恢复成 6 条，`toolCount` 仍为 1，不重复计数。）
+
+## 2. 测试隔离与离线 SSE
+
+- 所有会启动重放的用例（重放不污染、重放目标隔离、重放期间日志重写）都把「启动 → 断言」包进 `try/finally`，`finally` 必发 `/replay?action=stop`；断言失败也不会把重放状态漏给后续用例。
+- Host 测试不再起真实 HTTP 服务：新增进程内 SSE 驱动（`Writable` + `handle()` + 可选的 `zlib.createGunzip()`），同一个用例验证 identity 与 gzip 两种编码；首帧同步写出时用 `setImmediate` 延后清理，确保 handle 注册完 close 回调、清掉定时器。
+- 真实 HTTP 集成测试拆到独立文件 `test/http.test.cjs`，只监听 `127.0.0.1` 临时端口，覆盖 `/state`、`/events` 的 identity 与 gzip 首帧；独立命令 `npm run test:http`，不进入 `npm test` / `test:host`。
+- 没有为绕过环境限制做任何额外通道；`test:host` 完全离线，真实网络只属于 `test:http`。
+
+**命令**：
+
+- `npm test`：39 项（27 host + 4 shot + 8 frontend）
+- `npm run test:host`：27 项，纯进程内，约 4.9s
+- `npm run test:http`：3 项，本地 loopback，约 0.9s
+
+## 第 2 次返工自测
+
+| 项 | 结果 |
+| --- | --- |
+| `node --test test/session-isolation.test.cjs` | **14 pass / 0 fail** |
+| `npm.cmd test` | **39 pass / 0 fail**（约 11.9s） |
+| `npm.cmd run test:host` | **27 pass / 0 fail**（约 4.9s，无真实网络） |
+| `npm.cmd run test:http` | **3 pass / 0 fail**（约 0.9s） |
+| `node build.cjs` | 生成物无 diff |
+| `node check-docs.cjs` | 全部通过 |
+
+## 第 2 次返工状态
+
+**待评审（第 2 次返工后）**。需重启 DSH 后宿主改动才生效；本地提交见交付回复（未推送、未发布）。

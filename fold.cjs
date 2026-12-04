@@ -842,6 +842,7 @@ function sessionCacheStats() {
     return {
       id: e.id, lastUsed: e.lastUsed,
       events: e.events.list.length, frames: e.events.frames, folded: e.folded,
+      off: e.events.off, sig: e.events.sig,
       hasState: !!e.cache.state, hasReplay: !!e.replay,
     }
   })
@@ -858,7 +859,8 @@ function hashPrefix(buf, n) {
 
 /* 读日志 + 增量解帧；结果按会话记在 entry.events。
    返回 { events, readFrom }：-1 = 命中缓存没读盘；0 = 整份重读；>0 = 只追加了后半段。
-   只有校验通过的事件列表才会写进 entry.events —— 读取失败不能留下「有效缓存」。 */
+   原子提交：新事件先解到临时数组，校验全部通过后才写 entry.events；
+   失败时旧列表 / 帧数 / 偏移 / 指纹一律不动。追加提交只 push 新事件，不复制历史。 */
 function loadSessionEvents(entry, s, st, key) {
   const E = entry.events
   if (E.key === key) return { events: E.list, readFrom: -1 }
@@ -876,8 +878,7 @@ function loadSessionEvents(entry, s, st, key) {
   const from = canAppend ? E.frames : 0
   const readFrom = from
   const keep = canAppend ? E.list.length : 0
-  const list = canAppend ? E.list : []
-  if (!canAppend) list.length = 0
+  const fresh = []                 /* 本次新解出的事件：校验前不碰 E.list */
   const chunks = []
   let used = 0, parseFails = 0
   for (let i = from; i < heads.length; i++) {
@@ -893,9 +894,9 @@ function loadSessionEvents(entry, s, st, key) {
   const text = chunks.length ? Buffer.concat(chunks).toString('utf8') : ''
   for (const line of text.split('\n')) {
     if (!line) continue
-    try { list.push(JSON.parse(line)) } catch (e) { parseFails++ }
+    try { fresh.push(JSON.parse(line)) } catch (e) { parseFails++ }
   }
-  let events = list
+  let events = fresh
   let wholeRead = false
   /* 帧是按魔数切出来的，理论上可能切错。发现解析失败就整包再解一次，
      取数量多的那一份 —— 宁可慢一次，也不静默丢事件。 */
@@ -907,25 +908,32 @@ function loadSessionEvents(entry, s, st, key) {
         if (!line) continue
         try { alt.push(JSON.parse(line)) } catch (e) { }
       }
-      if (alt.length > list.length) { events = alt; wholeRead = true }
+      if (alt.length > keep + fresh.length) { events = alt; wholeRead = true }
     } catch (e) { }
   }
 
   /* 先校验，再提交：空日志 / 写到一半的日志不能被标记成有效缓存 */
-  if (events.length < 5 && st.size > 50000) throw new Error('会话日志正在写入（读到 ' + events.length + ' 条），稍后重试')
-  if (keep === 0 && events.length === 0) throw new Error('会话日志还是空的')
+  const count = wholeRead ? events.length : (keep + fresh.length)
+  if (count < 5 && st.size > 50000) throw new Error('会话日志正在写入（读到 ' + count + ' 条），稍后重试')
+  if (count === 0) throw new Error('会话日志还是空的')
 
   if (wholeRead) {
     /* 整包兜底后帧边界不可信：保留旧 key，下次强制整份重读 */
     entry.events = { key: E.key, list: events, file: s.file, frames: 0, off: 0, sig: '' }
-  } else {
+  } else if (canAppend) {
+    /* 校验已通过，才把新事件并入旧列表（只 push 新事件，不复制完整历史） */
+    for (let i = 0; i < fresh.length; i++) E.list.push(fresh[i])
     const off = used > 0 && frames.length ? frames[from + used - 1].end : prevOff
     const sig = used > 0 ? hashPrefix(buf, off) : E.sig
-    entry.events = { key: key, list: events, file: s.file, frames: from + used, off: off, sig: sig }
+    entry.events = { key: key, list: E.list, file: s.file, frames: from + used, off: off, sig: sig }
+  } else {
+    const off = used > 0 && frames.length ? frames[from + used - 1].end : prevOff
+    const sig = used > 0 ? hashPrefix(buf, off) : ''
+    entry.events = { key: key, list: fresh, file: s.file, frames: used, off: off, sig: sig }
   }
   /* 整份重读（重写 / 截断 / 重放期间被重写）→ 实时折叠器必须失效 */
   if (readFrom === 0) { entry.folder = null; entry.folded = 0 }
-  return { events: events, readFrom: wholeRead ? 0 : readFrom }
+  return { events: entry.events.list, readFrom: wholeRead ? 0 : readFrom }
 }
 
 /* 收尾：压成 /state 的形状，写进对应槽位（实时 entry.cache / 重放 entry.replay） */
