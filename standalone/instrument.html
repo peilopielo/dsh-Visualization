@@ -513,9 +513,18 @@ body.compact .dash{grid-template-columns:1fr}
      ?session=<id> 是初始的窗口本地绑定（DSH 面板/书签带进来），不再写全局 CURRENT。 */
   var WATCH = '';
   try { WATCH = new URLSearchParams(location.search).get('session') || ''; } catch (e) { }
-  var DATA_GEN = 0;                 /* 数据代际：切换会话时 +1，旧响应一律丢弃 */
+  var DATA_GEN = 0;                 /* 传输代际：只随手动切换/重连变化 */
+  var VIEW_GEN = 0;                 /* 显示代际：实际 sessionKey 变化（含自动跟随）也 +1 */
+  var CALL_SEQ = 0;                 /* 工具详情的独立请求序号 */
   function fullWatchId() { return WATCH ? (/^session-/.test(WATCH) ? WATCH : 'session-' + WATCH) : ''; }
-  function reqSession() { return WATCH || (M && M.sessionKey) || (M && M.session && M.session.id) || ''; }
+  function sameSession(a, b) {
+    return String(a || '').replace(/^session-/, '') === String(b || '').replace(/^session-/, '');
+  }
+  function reqSession() {
+    if (WATCH) return WATCH;
+    if (!M.ok) return '';           /* 数据源失效时不拿过期会话身份 */
+    return M.sessionKey || (M.session && M.session.id) || '';
+  }
   function API_URL(base) {
     var s = WATCH;
     if (!s) return base;
@@ -733,9 +742,20 @@ body.compact .dash{grid-template-columns:1fr}
   /* ---------------- 拉数据 ---------------- */
   var fails = 0;
   function applyState(j) {
-      fails = 0;
-      if (!j || !j.ok) { M.ok = false; M.state = 'NO DATA'; M.err = (j && j.error) || ''; render(); return }
-      M.ok = true; M.err = '';
+    fails = 0;
+    var incoming = (j && (j.sessionKey || (j.session && j.session.id))) || '';
+    var prev = M.sessionKey || (M.session && M.session.id) || '';
+    if (!j || !j.ok) {
+      /* 数据源失效：旧会话身份、详情、提示、动画全部作废 */
+      if (prev || M.ok) invalidateView();
+      M.ok = false; M.state = 'NO DATA'; M.err = (j && j.error) || '';
+      M.sessionKey = ''; M.session = {};
+      render();
+      return;
+    }
+    /* 自动跟随也会造成实际会话变化：同样作废旧会话的详情/重放响应/提示，但不重连 SSE */
+    if (incoming && incoming !== prev) invalidateView();
+    M.ok = true; M.err = '';
       M.state = j.state; M.turn = j.turn; M.step = j.step; M.turns = j.turns;
       var wasOpen = M.turnOpen;
     M.turnOpen = j.turnOpen; M.ctxPct = j.ctxPct; M.ctxUsed = j.ctxUsed; M.ctxWin = j.ctxWin;
@@ -858,6 +878,26 @@ body.compact .dash{grid-template-columns:1fr}
     } catch (e) { }
   }
 
+  function clearDetailAndTip() {
+    if (detEl) { detEl.innerHTML = ''; detEl.classList.remove('on'); }
+    try { hideTip(); } catch (e) { }
+    CHAIN_PREV = [];
+    HIT.items = [];
+    M.turnEndAt = 0; M.turnEndShown = 0;
+  }
+
+  /* 实际显示会话变了（手动切换或自动跟随）：
+     旧详情、重放 UI、提示、动画作废；但不触碰 SSE 连接（那是 DATA_GEN 的事）。 */
+  function invalidateView() {
+    VIEW_GEN++;
+    CALL_SEQ++;
+    clearDetailAndTip();
+    RP.on = false; RP.playing = false; RP.done = false;
+    clearReplayNotice();
+    M.sessionKey = '';
+    syncReplayUI();
+  }
+
   /* 切换中先把旧画面清空，避免旧会话的数据在等待新响应时还挂在屏幕上 */
   function resetForSwitch() {
     M.ok = false; M.state = 'OFFLINE'; M.err = '';
@@ -872,13 +912,7 @@ body.compact .dash{grid-template-columns:1fr}
     M.modelHist = []; M.compactions = []; M.prunedTokens = 0; M.llmErrors = 0;
     M.lastError = ''; M.retries = 0; M.sandbox = ''; M.permission = ''; M.planMode = false;
     M.sSteps = []; M.sJobs = []; M.sTools = []; M.sLog = []; M.sStats = [];
-    RP.on = false; RP.playing = false; RP.done = false;
-    /* 切会话时把旧会话的详情卡、悬浮提示、连线和动画状态一起清掉 */
-    if (detEl) { detEl.innerHTML = ''; detEl.classList.remove('on'); }
-    try { hideTip(); } catch (e) { }
-    CHAIN_PREV = [];
-    HIT.items = [];
-    M.turnEndAt = 0; M.turnEndShown = 0;
+    invalidateView();
     syncReplayUI();
     render();
   }
@@ -2561,6 +2595,11 @@ body.compact .dash{grid-template-columns:1fr}
     }
     syncReplayUI();
   }
+  function clearReplayNotice() {
+    RP_NOTICE = ''; RP_NOTICE_AT = 0;
+    if (RP_NOTICE_T) { clearTimeout(RP_NOTICE_T); RP_NOTICE_T = 0; }
+  }
+
   function syncReplayUI() {
     var b = $('rpPlay'), s = $('rpSpeed'), l = $('rpLive'), pr = $('rpProg');
     if (!b) return;
@@ -2590,18 +2629,19 @@ body.compact .dash{grid-template-columns:1fr}
       setReplayNotice('未确定当前会话，暂不能操作重放');
       return Promise.resolve();
     }
-    var gen = DATA_GEN;
+    var view = VIEW_GEN;
     var url = '/replay?' + qs + '&session=' + encodeURIComponent(s);
     return fetch(url, { cache: 'no-store' })
       .then(function (r) { return r.json() })
       .then(function (j) {
-        if (gen !== DATA_GEN) return;
+        /* 响应回来时，显示会话必须还是发起请求时那个 */
+        if (view !== VIEW_GEN || !sameSession(s, reqSession())) return;
         if (j && j.ok === false && j.error) {
           setReplayNotice(j.error);
           return;
         }
         setReplayNotice('');
-        return pull(gen);
+        return pull(DATA_GEN);
       })
       .catch(function () { });
   }
@@ -2955,13 +2995,17 @@ body.compact .dash{grid-template-columns:1fr}
   /* 工具的参数不进 /state（会把轮询放大），点开时按需拉 */
   function fetchCalls(name) {
     var s = reqSession();
-    var gen = DATA_GEN;
+    if (!s) return;
+    var view = VIEW_GEN;
+    var seq = ++CALL_SEQ;
     var url = '/calls?tool=' + encodeURIComponent(name) + '&limit=6' +
-      (s ? '&session=' + encodeURIComponent(s) : '');
+      '&session=' + encodeURIComponent(s);
     fetch(url, { cache: 'no-store' })
       .then(function (r) { return r.json() })
       .then(function (j) {
-        if (gen !== DATA_GEN) return;              /* 切会话后旧详情响应直接丢弃 */
+        /* 只有「最新一次工具详情请求 + 显示会话未变 + 详情卡仍开着」才能写 */
+        if (seq !== CALL_SEQ || view !== VIEW_GEN) return;
+        if (!sameSession(s, reqSession())) return;
         var box = $('dcalls'), sub = $('dsub');
         if (!box || !detEl || !detEl.classList.contains('on')) return;
         var cs = j.calls || [];
@@ -2974,7 +3018,7 @@ body.compact .dash{grid-template-columns:1fr}
         }).join('') || '<div class="cmd" style="color:var(--dim)">—</div>';
       })
       .catch(function () {
-        if (gen !== DATA_GEN) return;
+        if (seq !== CALL_SEQ || view !== VIEW_GEN) return;
         var box = $('dcalls');
         if (box) box.innerHTML = '<div class="cmd" style="color:var(--dim)">读不到调用记录</div>';
       });

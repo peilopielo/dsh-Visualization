@@ -106,6 +106,34 @@ async function clickTool(page) {
   return pt
 }
 
+async function toolNames(page) {
+  return page.evaluate(`(function () {
+    var h = window.__HIT;
+    if (!h || !h.items) return [];
+    var out = [];
+    h.items.forEach(function (i) {
+      if (i.kind === 'tool' && i.data && i.data.name && out.indexOf(i.data.name) < 0) out.push(i.data.name);
+    });
+    return out;
+  })()`)
+}
+
+/* 直接向 canvas 派发点击：只验证异步请求顺序，不受详情卡遮挡影响 */
+async function clickToolByName(page, name) {
+  const pt = await page.evaluate(`(function () {
+    var h = window.__HIT;
+    var it = (h.items || []).filter(function (i) { return i.kind === 'tool' && i.data && i.data.name === ${JSON.stringify(name)}; })[0];
+    if (!it) return null;
+    var a = (it.a0 + it.a1) / 2;
+    return { x: h.ox + Math.cos(a) * it.r, y: h.oy + Math.sin(a) * it.r };
+  })()`)
+  assert.ok(pt, '工具环上找不到 ' + name)
+  await page.evaluate(`(function () {
+    var e = document.getElementById('net');
+    e.dispatchEvent(new MouseEvent('click', { clientX: ${pt.x}, clientY: ${pt.y}, bubbles: true }));
+  })()`)
+}
+
 async function titleOf(page) {
   return page.evaluate("(function () { var e = document.getElementById('tTitle'); return e ? e.textContent : null })()")
 }
@@ -449,5 +477,135 @@ test('查看子智能体会话不影响自动跟随', { timeout: 120000 }, async
   } finally {
     await closeQuietly(autoPage, null)
     await closeQuietly(childPage, server)
+  }
+})
+
+/* ---------------- 返工：实际显示会话变化、工具详情序号、重放响应身份 ---------------- */
+
+test('自动跟随切换会话时旧详情/提示失效，但不重连 SSE', { timeout: 120000 }, async () => {
+  const server = await makeServer()
+  let page = null
+  try {
+    page = await openPage(server, '')          /* 自动模式：没有 WATCH，靠自动跟随 */
+    await clickTool(page)
+    const opened = server.sseStats().opened
+    const detailBefore = await page.evaluate("document.getElementById('tdetail').classList.contains('on')")
+    assert.strictEqual(detailBefore, true, '前提：详情卡已打开')
+
+    server.setDefault(B)
+    server.pushAll()
+    await waitTitle(page, '窗口 B')
+    await sleep(150)
+
+    const after = await page.evaluate(`(function () {
+      var d = document.getElementById('tdetail');
+      var t = document.getElementById('tip');
+      return { detailOn: d.classList.contains('on'), detailHtml: d.innerHTML, tipOn: t.classList.contains('on') };
+    })()`)
+    assert.strictEqual(after.detailOn, false, '自动跟随切会话后详情卡应关闭')
+    assert.strictEqual(after.detailHtml, '', '详情内容应清空')
+    assert.strictEqual(after.tipOn, false, '悬浮提示应收起')
+    assert.strictEqual(server.sseStats().opened, opened, '自动跟随不应重连 SSE')
+    assert.strictEqual(await page.evaluate('__M.sessionKey'), B)
+    assert.deepStrictEqual(page.collectErrors(), [], '不应有 JS 异常')
+  } finally {
+    await closeQuietly(page, server)
+  }
+})
+
+test('同一会话内连续查看两个工具，迟到的旧详情不覆盖新详情', { timeout: 120000 }, async () => {
+  const server = await makeServer()
+  let page = null
+  try {
+    page = await openPage(server, A)
+    const names = await toolNames(page)
+    assert.ok(names.length >= 2, '前提：至少有两个工具扇区，实际 ' + JSON.stringify(names))
+    const first = names[0], second = names[1]
+    server.setCallDelayFor(first, 500)
+
+    await clickToolByName(page, first)
+    await waitFor(() => server.requests.callQueries.some((q) => q.tool === first), '第一个工具请求')
+    await clickToolByName(page, second)
+    await waitFor(() => server.requests.callQueries.some((q) => q.tool === second), '第二个工具请求')
+
+    await sleep(800)
+    const text = await page.evaluate("document.getElementById('dcalls').innerText")
+    assert.ok(text.indexOf('tool=' + second) >= 0, '应显示第二个工具，实际：' + text)
+    assert.ok(text.indexOf('tool=' + first) < 0, '迟到的第一个工具响应不能覆盖，实际：' + text)
+    assert.deepStrictEqual(page.collectErrors(), [], '不应有 JS 异常')
+  } finally {
+    await closeQuietly(page, server)
+  }
+})
+
+test('自动跟随切换后，迟到的重放响应不再提示', { timeout: 120000 }, async () => {
+  const server = await makeServer()
+  server.setReplayReply({
+    ok: false, busy: true, error: '另一个会话正在重放（单实例）',
+    replay: { on: true, sid: B, idx: 1, total: 8 }
+  })
+  server.setReplayDelay(500)
+  let page = null
+  try {
+    page = await openPage(server, '')
+    await page.evaluate("document.getElementById('rpPlay').click()")
+    await waitFor(() => server.requests.replayQueries.length > 0, '重放请求发出')
+
+    server.setDefault(B)
+    server.pushAll()
+    await waitTitle(page, '窗口 B')
+    await sleep(700)
+
+    const text = await page.evaluate("document.getElementById('rpProg').textContent")
+    assert.ok(text.indexOf('另一个会话正在重放') < 0, '切走后的旧重放响应不应提示，实际：' + text)
+    assert.deepStrictEqual(page.collectErrors(), [], '不应有 JS 异常')
+  } finally {
+    await closeQuietly(page, server)
+  }
+})
+
+test('切换会话后清除旧会话的重放提示', { timeout: 120000 }, async () => {
+  const server = await makeServer()
+  server.setReplayReply({
+    ok: false, busy: true, error: '另一个会话正在重放（单实例）',
+    replay: { on: true, sid: B, idx: 1, total: 8 }
+  })
+  let page = null
+  try {
+    page = await openPage(server, A)
+    await page.evaluate("document.getElementById('rpPlay').click()")
+    await waitFor(async () => (await page.evaluate("document.getElementById('rpProg').textContent")).indexOf('另一个会话正在重放') >= 0,
+      '冲突提示出现')
+
+    await pick(page, C)
+    await waitTitle(page, '窗口 C')
+    const text = await page.evaluate("document.getElementById('rpProg').textContent")
+    assert.ok(text.indexOf('另一个会话正在重放') < 0, '切换后旧提示应清除，实际：' + text)
+  } finally {
+    await closeQuietly(page, server)
+  }
+})
+
+test('数据源失效后不再使用过期会话身份操作重放', { timeout: 120000 }, async () => {
+  const server = await makeServer()
+  let page = null
+  try {
+    page = await openPage(server, '')
+    assert.ok(await page.evaluate('__M.sessionKey'), '前提：自动模式已拿到会话身份')
+
+    server.setState(A, { ok: false, error: '模拟不可读' })
+    server.pushAll()
+    await waitFor(async () => (await page.evaluate('__M.state')) === 'NO DATA', '页面进入 NO DATA')
+    assert.strictEqual(await page.evaluate('__M.sessionKey'), '', '失效后应清空过期 sessionKey')
+
+    const before = server.requests.replayQueries.length
+    await page.evaluate("document.getElementById('rpPlay').click()")
+    await waitFor(async () => (await page.evaluate("document.getElementById('rpProg').textContent")).indexOf('未确定当前会话') >= 0,
+      '未确定会话提示')
+    await sleep(200)
+    assert.strictEqual(server.requests.replayQueries.length, before, '失效后不应再发 /replay')
+    assert.deepStrictEqual(page.collectErrors(), [], '不应有 JS 异常')
+  } finally {
+    await closeQuietly(page, server)
   }
 })

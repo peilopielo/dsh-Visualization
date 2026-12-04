@@ -31,7 +31,7 @@ function readBody(req, limit) {
 function startServer(opts) {
   opts = opts || {}
   const states = opts.states ? Object.assign({}, opts.states) : null
-  const singleState = opts.state || { ok: false, error: '测试没有提供 /state 夹具' }
+  let singleState = opts.state || { ok: false, error: '测试没有提供 /state 夹具' }
   const prefs = Object.assign({}, opts.prefs || {})
   const sessions = opts.sessions || [{
     id: 'session-mock-0000-1111-2222-333333333333',
@@ -45,6 +45,8 @@ function startServer(opts) {
   const defaultDelay = Number(opts.stateDelayMs || 0)
   let nextDelay = 0
   let callDelay = Number(opts.callDelay || 0)
+  const callDelays = {}
+  let replayDelay = 0
   let replayReply = opts.replayReply
     ? JSON.parse(JSON.stringify(opts.replayReply))
     : { ok: true, replay: { on: false } }
@@ -190,8 +192,12 @@ function startServer(opts) {
       requests.calls++
       const query = { tool: q.get('tool') || '', session: q.get('session') || '' }
       requests.callQueries.push(query)
-      const reply = { tool: query.tool, calls: [] }
-      if (callDelay) setTimeout(() => json(res, reply), callDelay)
+      const reply = {
+        tool: query.tool,
+        calls: [{ t: Date.now(), turn: 1, step: 1, args: 'tool=' + query.tool }]
+      }
+      const delay = callDelays[query.tool] != null ? Number(callDelays[query.tool]) : callDelay
+      if (delay) setTimeout(() => json(res, reply), delay)
       else json(res, reply)
       return
     }
@@ -213,7 +219,9 @@ function startServer(opts) {
         step: q.get('step') || ''
       }
       requests.replayQueries.push(query)
-      json(res, JSON.parse(JSON.stringify(replayReply)))
+      const reply = JSON.parse(JSON.stringify(replayReply))
+      if (replayDelay) setTimeout(() => json(res, reply), replayDelay)
+      else json(res, reply)
       return
     }
 
@@ -271,6 +279,16 @@ function startServer(opts) {
         },
         setCallDelay(ms) {
           callDelay = Number(ms) || 0
+        },
+        setCallDelayFor(tool, ms) {
+          callDelays[tool] = Number(ms) || 0
+        },
+        setReplayDelay(ms) {
+          replayDelay = Number(ms) || 0
+        },
+        setState(sessionId, body) {
+          if (states) states[normSession(sessionId) || sessionId] = body
+          else singleState = body
         },
         setReplayReply(reply) {
           replayReply = JSON.parse(JSON.stringify(reply))

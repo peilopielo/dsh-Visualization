@@ -172,3 +172,65 @@
 - 切换查看窗口不再停止重放，重放会继续在宿主运行；这是「共享重放」的预期行为，但意味着切走后仍占用单实例重放名额，直到有人显式 stop。
 - 子会话不在 `/sessions` 下拉列表里，只能通过子智能体节点或带 `?session=<child-id>` 的 URL 打开。
 - 轮询顺序保护依赖页面进程内的单调序号；多标签页各自独立，不共享序号（也不需要）。
+
+---
+
+# 返工记录（Codex 验收反馈 · 前端异步隔离，2026-12-05）
+
+原提交：`e19cce0`。本轮只改前端异步响应隔离与测试，不动宿主架构。
+
+## 1. 实际显示会话变化（含自动跟随）也作废旧视图
+
+- 新增 `VIEW_GEN`（显示代际），与 `DATA_GEN`（传输代际）分开：
+  - 手动切换：`DATA_GEN++`（重连 SSE）且 `VIEW_GEN++`；
+  - 自动跟随导致 `sessionKey` 变化：只 `VIEW_GEN++`，**不重连 SSE**。
+- `applyState()` 比较 incoming/prev 会话身份；变化时调用 `invalidateView()`：
+  - 关闭并清空工具详情卡、收起悬浮提示；
+  - 清空 `CHAIN_PREV` / `HIT.items` / `M.turnEndAt`；
+  - 重置本窗口的 `RP` 状态并清除旧重放提示；
+  - 清空 `M.sessionKey`（随后由新状态重新赋值）。
+- 数据源失效（`ok:false`）时同样 `invalidateView()`，并清空 `M.sessionKey` / `M.session`；`reqSession()` 在 `M.ok === false` 且非手动绑定时返回空，避免用过期身份去 `/calls` `/replay`。
+
+## 2. 工具详情独立请求序号
+
+- 新增 `CALL_SEQ`：每次 `fetchCalls()` 取号；响应落地前必须同时满足
+  `seq === CALL_SEQ`、`VIEW_GEN` 未变、实际会话仍是发起时的会话、详情卡仍打开。
+- 同一会话内连续看两个工具时，晚到的第一个响应会被丢弃，不会覆盖第二个详情。
+
+## 3. 重放响应校验实际会话身份
+
+- `replayCall()` 记录发起时的 `VIEW_GEN` 与会话 id；响应回来要求两者都仍匹配，否则直接丢弃（不提示、不 `pull`）。
+- `invalidateView()` 清除 `RP_NOTICE`，因此手动或自动切会话后旧冲突提示立即消失。
+- 身份未知（`reqSession()` 为空）仍然禁止发 `/replay`，提示「未确定当前会话」。
+- 重放冲突提示继续在普通 render/SSE 推送中保留，只有下一次重放操作成功才清除。
+
+## 新增确定性回归（`test/frontend-window.test.cjs`，新增 5 项，共 16 项）
+
+1. 自动跟随切换会话：旧详情与悬浮提示立即失效、内容清空，且 SSE 的 `opened` 计数不变（未重连）。
+2. 同一会话连续点两个工具：第一个 `/calls` 延迟 500ms，第二个立即返回；800ms 后详情仍显示第二个工具，第一个不覆盖。
+3. 自动跟随切换后，延迟 500ms 的 busy 重放响应不再出现提示。
+4. 手动切换会话后，旧重放冲突提示立即清除。
+5. 数据源失效进入 NO DATA 后 `sessionKey` 清空，点击重播不发 `/replay`，给出「未确定当前会话」提示。
+
+`test/frontend-server.cjs` 新增 `setState()`、`setCallDelayFor(tool, ms)`、`setReplayDelay(ms)`，并把 `/calls` 响应改为带 `tool=<name>` 的可断言内容。
+
+## 返工自测
+
+| 项 | 结果 |
+| --- | --- |
+| `node --test test/frontend-window.test.cjs` | **16 pass / 0 fail** |
+| `npm.cmd test` | **59 pass / 0 fail**（31 host + 4 shot + 24 frontend，约 31.3s） |
+| `npm.cmd run test:host` | **31 pass / 0 fail**（约 4.9s，无真实网络） |
+| `npm.cmd run test:http` | **3 pass / 0 fail** |
+| `node build.cjs` | 170012 字符、内联 5 个语言包 |
+| `node check-docs.cjs` | 全部通过 |
+
+## 返工状态
+
+**待评审（前端异步隔离返工后）**。页面刷新即可生效，无需重启 DSH（本轮未改宿主）。
+
+## 本轮新增风险
+
+- 自动跟随切换会清掉本窗口的重放 UI 与提示（共享重放本身仍在宿主继续）；切回该会话会按 `/state` 重新显示重放状态。
+- 手动绑定（`?session=`）的窗口在数据源失效时仍保留显式目标（用户主动选择的身份），只是不再用旧 `sessionKey`；这是有意的区分。
+- 工具详情只保留「最新一次请求」的结果，早到的前一次也会被丢弃（以最新点击为准）。
