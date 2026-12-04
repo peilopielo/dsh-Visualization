@@ -17,6 +17,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const zlib = require('node:zlib')
+const http = require('node:http')
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dshviz-iso-'))
 const SESSIONS_ROOT = path.join(ROOT, 'sessions')
@@ -69,6 +70,22 @@ function baseEvents(id, toolName) {
   ]
 }
 
+/* 固定 6 条事件、单帧的日志：用来验证「帧数不变但内容被重写」 */
+function simpleLog(id, turn, toolName) {
+  const t = Date.now() - 30000
+  const callId = 'call-' + toolName + '-' + turn
+  return [
+    ev('session', t, { id: id, cwd: 'D:\\iso', agentPreset: 'standard', delegationDepth: 0 }),
+    ev('turn/start', t + 1, { turn: turn }),
+    ev('step/start', t + 2, { turn: turn, step: 1 }),
+    ev('tool/call', t + 3, { name: toolName, callId: callId, arguments: '{}', turn: turn, step: 1 }),
+    ev('tool/result', t + 4, {
+      name: toolName, message: { source: { callId: callId }, isError: false }, turn: turn, step: 1
+    }),
+    ev('turn/end', t + 5, { turn: turn, reason: 'done' }),
+  ]
+}
+
 /* 假的 req/res：直接驱动 handle()，用来测 /select 与 /replay */
 function callHandle(url) {
   return new Promise(function (resolve, reject) {
@@ -96,6 +113,51 @@ function callHandle(url) {
 test.after(function () {
   try { fs.rmSync(ROOT, { recursive: true, force: true }) } catch (e) { }
 })
+
+/* 起一个真实 HTTP 服务来测 SSE（handle 内部含 gzip/流式逻辑，直接走网络更可信） */
+function startHandleServer() {
+  return new Promise(function (resolve, reject) {
+    const server = http.createServer(function (req, res) { core.handle(req, res) })
+    server.on('error', reject)
+    server.listen(0, '127.0.0.1', function () {
+      resolve({ server: server, port: server.address().port })
+    })
+  })
+}
+
+/* 读 /events 的第一条 data（跳过开头的 retry 注释块） */
+function firstSse(port, urlPath) {
+  return new Promise(function (resolve, reject) {
+    let settled = false
+    const finish = function (fn, v) {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      fn(v)
+    }
+    const req = http.get({
+      host: '127.0.0.1', port: port, path: urlPath,
+      headers: { 'accept-encoding': 'identity' }
+    }, function (res) {
+      let buf = ''
+      res.setEncoding('utf8')
+      res.on('data', function (chunk) {
+        buf += chunk
+        const m = /(?:^|\n)data: ([^\n]*)\n\n/.exec(buf)
+        if (!m) return
+        req.destroy()
+        try { finish(resolve, JSON.parse(m[1])) } catch (e) { finish(reject, e) }
+      })
+      res.on('error', function (e) { finish(reject, e) })
+    })
+    req.on('error', function (e) { finish(reject, e) })
+    const timer = setTimeout(function () {
+      req.destroy()
+      finish(reject, new Error('SSE 首帧超时：' + urlPath))
+    }, 5000)
+    if (timer.unref) timer.unref()
+  })
+}
 
 test('A/B 交替读取：状态与统计互不串台', function () {
   writeSession(A, baseEvents(A, 'read'))
@@ -248,4 +310,140 @@ test('HTTP /state 按 session 参数返回对应会话，互不串台', async fu
 
   const auto = await callHandle('/state')
   assert.strictEqual(auto.body.session.id, B, '不带参数时应跟随 CURRENT（B）')
+})
+
+/* ---------------- 返工：重放目标隔离 / 重写检测 / 失败缓存 / 身份 / 容量 ---------------- */
+
+test('重放只作用于目标会话：refresh、stateBody、SSE 对 B 保持实时', async function () {
+  await callHandle('/select?session=' + A)
+  const liveB = core.refresh(false, B)
+  assert.ok(liveB.state, 'B 应有实时状态')
+  const liveBStats = JSON.stringify(liveB.state.toolStats)
+  const liveBTurn = liveB.state.turn
+
+  const started = await callHandle('/replay?action=start&mode=seq&step=30')
+  assert.strictEqual(started.body.replay.on, true)
+  await sleep(40)
+
+  /* refresh(B) 不能被 A 的重放替换 */
+  const bDuring = core.refresh(false, B)
+  assert.strictEqual(bDuring.state, liveB.state, 'refresh(B) 应命中自己的实时缓存')
+  assert.strictEqual(JSON.stringify(bDuring.state.toolStats), liveBStats)
+
+  /* /state：B 无重放信息，A 有 */
+  const rb = await callHandle('/state?session=' + B)
+  assert.strictEqual(rb.body.session.id, B)
+  assert.strictEqual(rb.body.replay.on, false, 'B 的 /state 不应带重放信息')
+  assert.strictEqual(rb.body.turn, liveBTurn)
+  const ra = await callHandle('/state?session=' + A)
+  assert.strictEqual(ra.body.replay.on, true, 'A 的 /state 应处于重放')
+
+  /* SSE：同一套判断 */
+  const srv = await startHandleServer()
+  try {
+    const evB = await firstSse(srv.port, '/events?session=' + B)
+    assert.strictEqual(evB.session.id, B)
+    assert.strictEqual(evB.replay.on, false, 'B 的 SSE 不应带重放信息')
+    assert.strictEqual(evB.turn, liveBTurn)
+    const evA = await firstSse(srv.port, '/events?session=' + A)
+    assert.strictEqual(evA.replay.on, true, 'A 的 SSE 应处于重放')
+  } finally {
+    try { srv.server.closeAllConnections() } catch (e) { }
+    await new Promise(function (r) { srv.server.close(r) })
+  }
+  await callHandle('/replay?action=stop')
+})
+
+test('日志重写但帧数不变：必须重新折叠', function () {
+  const before = core.refresh(true, A)
+  assert.strictEqual(before.state.turn, 9, '前提：A 当前是第 9 轮')
+  const stat = core.sessionCacheStats().filter(function (s) { return s.id === A })[0]
+  assert.strictEqual(stat.frames, 1, '前提：A 当前是单帧日志')
+
+  const rewritten = simpleLog(A, 21, 'glob')
+  assert.strictEqual(rewritten.length, 6)
+  writeSession(A, rewritten)              /* 仍是 1 帧，帧数不变 */
+
+  const after = core.refresh(true, A)
+  assert.strictEqual(after.state.turn, 21, '重写后应按新内容折叠')
+  assert.strictEqual(after.state.toolCount, 1)
+  assert.strictEqual(after.state.toolStats[0].name, 'glob')
+})
+
+test('重放期间日志重写：停止后实时折叠器必须失效', async function () {
+  await callHandle('/select?session=' + A)
+  const liveBefore = core.refresh(false, A)
+  assert.strictEqual(liveBefore.state.turn, 21, '前提：A 当前是第 21 轮')
+  const liveState = liveBefore.state        /* 捕获状态对象本身：槽位对象的 .state 会被替换 */
+
+  await callHandle('/replay?action=start&mode=seq&step=30')
+  await sleep(40)
+
+  writeSession(A, simpleLog(A, 31, 'present'))   /* 重放期间整份重写（帧数仍为 1） */
+  await callHandle('/state?session=' + A)         /* 让重放侧读到重写 */
+  await sleep(20)
+
+  await callHandle('/replay?action=stop')
+  const after = core.refresh(false, A)
+  assert.strictEqual(after.state.turn, 31, '停止重放后应基于重写后的日志重建')
+  assert.strictEqual(after.state.toolStats[0].name, 'present')
+  assert.notStrictEqual(after.state, liveState, '应生成新状态，而不是复用重写前的对象')
+})
+
+test('空日志重复读取保持错误，恢复后能重新读取', function () {
+  fs.mkdirSync(dirOf(D), { recursive: true })
+  fs.writeFileSync(fileOf(D), Buffer.alloc(0))
+
+  const e1 = core.refresh(true, D)
+  assert.strictEqual(e1.state, null, '空日志不应产出状态')
+  assert.ok(e1.error, '空日志应带错误信息')
+
+  const e2 = core.refresh(true, D)
+  assert.strictEqual(e2.state, null, '重复读取不能把空事件列表当成有效缓存')
+  assert.ok(e2.error, '重复读取仍应保持错误')
+
+  writeSession(D, baseEvents(D, 'recover'))
+  const e3 = core.refresh(true, D)
+  assert.strictEqual(e3.state.session.id, D, '日志恢复后应能重新读取')
+  assert.strictEqual(e3.state.toolStats[0].name, 'recover')
+})
+
+test('/calls 使用宿主解析的会话身份，不依赖事件里的 id 格式', async function () {
+  const E = 'session-eeeeeeee-0000-0000-0000-000000000005'
+  const events = baseEvents(E, 'read')
+  events[0].data.id = 'opaque-event-id'       /* 和目录 id 不同 */
+  writeSession(E, events)
+
+  await callHandle('/select?session=' + E)
+  const state = await callHandle('/state?session=' + E)
+  assert.strictEqual(state.body.session.id, 'opaque-event-id', '前提：事件里的 id 不是目录 id')
+
+  const r = await callHandle('/calls?tool=read&limit=5')
+  assert.strictEqual(r.body.calls.length, 1, '/calls 应能找到这个会话的工具调用')
+  assert.strictEqual(r.body.calls[0].turn, 1)
+})
+
+test('缓存容量参数校验与确定性 LRU 淘汰', function () {
+  assert.strictEqual(core.sessionCacheLimit(), 2, '本测试文件通过环境变量设为 2')
+  const dflt = 8
+  for (const v of ['abc', '0', '-3', '2.5', 'Infinity', 'NaN', ' ']) {
+    assert.strictEqual(core.parseSessionCacheMax(v), dflt,
+      '非法值 ' + JSON.stringify(v) + ' 应回落默认值')
+  }
+  assert.strictEqual(core.parseSessionCacheMax(undefined), dflt)
+  assert.strictEqual(core.parseSessionCacheMax(null), dflt)
+  assert.strictEqual(core.parseSessionCacheMax('3'), 3)
+  assert.strictEqual(core.parseSessionCacheMax(' 4 '), 4)
+
+  core.refresh(true, A)
+  core.refresh(true, B)
+  core.refresh(true, C)
+  core.refresh(false, B)      /* 触碰 B，让它成为最新 */
+  core.refresh(true, D)       /* 触发淘汰：应淘汰最久未用的 C */
+
+  const ids = core.sessionCacheStats().map(function (s) { return s.id })
+  assert.strictEqual(ids.length, 2, '缓存会话数不应超过上限')
+  assert.ok(ids.indexOf(B) >= 0, '刚访问的 B 不应被淘汰：' + ids.join(','))
+  assert.ok(ids.indexOf(D) >= 0, 'D 应进入缓存：' + ids.join(','))
+  assert.ok(ids.indexOf(C) < 0, '最久未用的 C 应被淘汰：' + ids.join(','))
 })

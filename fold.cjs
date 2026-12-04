@@ -14,6 +14,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const os = require('node:os')
 const zlib = require('node:zlib')
+const crypto = require('node:crypto')
 
 const PORT = 0
 /* CURRENT = 当前盯着的会话 id；null 表示"自动跟最新"。可以在页面上切换。 */
@@ -752,8 +753,22 @@ function fold(events) {
 /* 每个会话一套：状态缓存、解帧结果、增量折叠器，互不影响。
    SESSIONS 是 LRU：超过上限就淘汰最久未用的会话（只丢内存缓存，磁盘日志不动），
    下次再看它会重新解帧/折叠。容量可用 DSHVIZ_SESSION_CACHE_MAX 调（默认 8）。 */
-const SESSION_CACHE_MAX = Math.max(1, Number(process.env.DSHVIZ_SESSION_CACHE_MAX || 8))
+const DEFAULT_SESSION_CACHE_MAX = 8
+
+/* 非法配置（非数字、小数、0/负数、Infinity、空串）一律回落到默认值 */
+function parseSessionCacheMax(raw) {
+  if (raw === undefined || raw === null) return DEFAULT_SESSION_CACHE_MAX
+  const txt = String(raw).trim()
+  if (!txt) return DEFAULT_SESSION_CACHE_MAX
+  const n = Number(txt)
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1) return DEFAULT_SESSION_CACHE_MAX
+  return n
+}
+
+const SESSION_CACHE_MAX = parseSessionCacheMax(process.env.DSHVIZ_SESSION_CACHE_MAX)
 const SESSIONS = new Map()
+/* 单调递增的访问序号：同一毫秒内的访问也能排出确定的 LRU 顺序 */
+let SESSION_TICK = 0
 
 /* REPLAY：把会话自己的历史按虚拟时钟快进播放
    t0/t1 = 首末事件时间；elapsed = 已播放的真实毫秒；vtime = t0 + elapsed*speed
@@ -795,7 +810,7 @@ function newSessionEntry(id) {
   return {
     id: id,
     cache: { key: '', at: 0, state: null, error: null },       /* 实时状态 */
-    events: { key: '', list: [], file: '', frames: 0 },        /* 解帧结果 */
+    events: { key: '', list: [], file: '', frames: 0, off: 0, sig: '' }, /* 解帧结果 + 前缀指纹 */
     folder: null,                                              /* 增量折叠器 */
     folded: 0,                                                 /* 已 push 进 folder 的事件数 */
     replay: null,                                              /* 重放结果（与实时分开） */
@@ -806,7 +821,7 @@ function newSessionEntry(id) {
 function sessionEntry(id) {
   let e = SESSIONS.get(id)
   if (!e) { e = newSessionEntry(id); SESSIONS.set(id, e) }
-  e.lastUsed = Date.now()
+  e.lastUsed = ++SESSION_TICK
   return e
 }
 
@@ -832,17 +847,32 @@ function sessionCacheStats() {
   })
 }
 
+/* 当前生效的缓存容量（非法配置已回落默认值） */
+function sessionCacheLimit() { return SESSION_CACHE_MAX }
+
+/* 前缀指纹：区分「日志追加」与「日志被整份重写」。
+   只凭帧数判断会漏掉重写后帧数不变的情况，这里对已消费的字节做校验。 */
+function hashPrefix(buf, n) {
+  return crypto.createHash('sha1').update(buf.subarray(0, n)).digest('hex')
+}
+
 /* 读日志 + 增量解帧；结果按会话记在 entry.events。
-   返回 { events, readFrom }：-1 = 命中缓存没读盘；0 = 整份重读；>0 = 只追加了后半段。 */
+   返回 { events, readFrom }：-1 = 命中缓存没读盘；0 = 整份重读；>0 = 只追加了后半段。
+   只有校验通过的事件列表才会写进 entry.events —— 读取失败不能留下「有效缓存」。 */
 function loadSessionEvents(entry, s, st, key) {
   const E = entry.events
   if (E.key === key) return { events: E.list, readFrom: -1 }
-  /* 日志是多帧追加的：只解「上次之后新追加的帧」，不必每次啃完 14MB */
+  /* 日志是多帧追加的：只解「上次之后新追加的帧」，不必每次啃完 14MB。
+     但必须先确认已消费的前缀没被改写：帧数一样也可能是整份重写。 */
   const buf = fs.readFileSync(s.file)
   const frames = zstdFrames(buf)
   const heads = frames.length ? frames.map(function (f) { return f.start }) : [0]
+  const prevOff = Number(E.off) || 0
   const sameFile = E.file === s.file
-  const canAppend = sameFile && E.frames > 0 && heads.length >= E.frames
+  let canAppend = false
+  if (sameFile && E.frames > 0 && prevOff > 0 && E.sig && buf.length >= prevOff && heads.length >= E.frames) {
+    canAppend = hashPrefix(buf, prevOff) === E.sig
+  }
   const from = canAppend ? E.frames : 0
   const readFrom = from
   const keep = canAppend ? E.list.length : 0
@@ -880,11 +910,21 @@ function loadSessionEvents(entry, s, st, key) {
       if (alt.length > list.length) { events = alt; wholeRead = true }
     } catch (e) { }
   }
-  if (wholeRead) entry.events = { key: E.key, list: events, file: s.file, frames: 0 }
-  else entry.events = { key: key, list: events, file: s.file, frames: from + used }
-  /* 文件很大却只解析出个位数事件 = 撞上写入窗口，别缓存这次结果 */
+
+  /* 先校验，再提交：空日志 / 写到一半的日志不能被标记成有效缓存 */
   if (events.length < 5 && st.size > 50000) throw new Error('会话日志正在写入（读到 ' + events.length + ' 条），稍后重试')
   if (keep === 0 && events.length === 0) throw new Error('会话日志还是空的')
+
+  if (wholeRead) {
+    /* 整包兜底后帧边界不可信：保留旧 key，下次强制整份重读 */
+    entry.events = { key: E.key, list: events, file: s.file, frames: 0, off: 0, sig: '' }
+  } else {
+    const off = used > 0 && frames.length ? frames[from + used - 1].end : prevOff
+    const sig = used > 0 ? hashPrefix(buf, off) : E.sig
+    entry.events = { key: key, list: events, file: s.file, frames: from + used, off: off, sig: sig }
+  }
+  /* 整份重读（重写 / 截断 / 重放期间被重写）→ 实时折叠器必须失效 */
+  if (readFrom === 0) { entry.folder = null; entry.folded = 0 }
   return { events: events, readFrom: wholeRead ? 0 : readFrom }
 }
 
@@ -911,6 +951,7 @@ function finishState(slot, S, s, st, count, isReplay, key) {
   slot.at = Date.now()
   slot.state = S
   slot.error = null
+  slot.sessionId = s.id            /* 供 stateBody / SSE 判断这是哪个会话的槽位 */
   return slot
 }
 
@@ -960,9 +1001,12 @@ function refresh(force, sessionId) {
   const entry = sessionEntry(s.id)
   evictSessions(s.id)
 
+  /* 重放只作用于 REPLAY.sid 这个会话；别的会话照常返回实时状态 */
+  const isReplayTarget = !!(REPLAY && REPLAY.sid === s.id)
+
   let st
   try { st = fs.statSync(s.file) } catch (e) {
-    const slot = REPLAY
+    const slot = isReplayTarget
       ? (entry.replay = entry.replay || { key: '', at: 0, state: null, error: null })
       : entry.cache
     slot.at = Date.now()
@@ -972,7 +1016,7 @@ function refresh(force, sessionId) {
   const key = s.id + ':' + st.size + ':' + st.mtimeMs
 
   /* 重放：单独算、单独存，不碰实时 cache / folder，也不影响别的会话 */
-  if (REPLAY) {
+  if (isReplayTarget) {
     entry.replay = entry.replay || { key: '', at: 0, state: null, error: null }
     try {
       const loaded = loadSessionEvents(entry, s, st, key)
@@ -1166,7 +1210,9 @@ function stateBody(c) {
     try { body.children = childrenOf(body.session.id) } catch (e) { body.children = [] }
   }
   if (ORIGIN) body.origin = ORIGIN
-  if (REPLAY) {
+  /* 只有重放目标会话（REPLAY.sid）才带重放信息；别的会话必须继续返回实时状态 */
+  const replayHere = !!(REPLAY && c && c.sessionId && c.sessionId === REPLAY.sid)
+  if (replayHere) {
     const vt = replayVTime()
     body.replay = {
       on: true, mode: REPLAY.mode, playing: REPLAY.playing, speed: REPLAY.speed,
@@ -1571,8 +1617,9 @@ function handle(req, res) {
       try {
         const c = refresh(false, sid)
         const body = stateBody(c)
-        /* 变化判据：文件版本 + 重放进度 + 运行状态 —— 没变就不发 */
-        const key = String(c.key) + '|' + (REPLAY ? REPLAY.idx : '') + '|' +
+        /* 变化判据：文件版本 + 重放进度（仅重放目标）+ 运行状态 —— 没变就不发 */
+        const replayHere = !!(REPLAY && c && c.sessionId && c.sessionId === REPLAY.sid)
+        const key = String(c.key) + '|' + (replayHere ? REPLAY.idx : '') + '|' +
           (body.state || '') + '|' + (body.turn || 0) + '|' + (body.step || 0)
         if (key === last) return
         last = key
@@ -1597,9 +1644,10 @@ function handle(req, res) {
   if (url === '/calls') {
     const tool = q.get('tool') || ''
     const lim = Math.min(40, Number(q.get('limit') || 8))
-    const cur = refresh(false)
-    const curId = cur && cur.state && cur.state.session && cur.state.session.id
-    const curEntry = curId ? SESSIONS.get(curId) : null
+    refresh(false)
+    /* 会话身份以宿主解析出的目录 id 为准，不依赖会话事件里 id 的字符串格式 */
+    const curSession = pickSession()
+    const curEntry = curSession ? SESSIONS.get(curSession.id) : null
     const list = curEntry ? curEntry.events.list : []
     const out = []
     for (let k = list.length - 1; k >= 0 && out.length < lim; k--) {
@@ -1687,6 +1735,6 @@ function handle(req, res) {
 module.exports = {
   startNotifier, notifyStats, notifierTick, readNotifyPrefs,
   handle, listSessions, pickSession, refresh, fold, makeFolder, childrenOf, followInfo, noteViewed, zstdFrames, unzstdAll,
-  sessionCacheStats,
+  sessionCacheStats, sessionCacheLimit, parseSessionCacheMax,
   setOrigin, setPolicy, startHelper, helperPort, hasZstd: HAS_ZSTD,
 }

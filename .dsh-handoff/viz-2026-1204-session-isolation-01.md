@@ -107,3 +107,84 @@
 ## 验收过程中的一次抖动（已处理）
 
 提交后复跑时，`test/shot.test.cjs` 的「外部传入 profile 不被删除」用例在清理**测试自己的**外部目录时偶发 Windows EPERM（并行跑测 + 文件锁），与本次 `fold.cjs` 改动无关。已给该测试的临时目录删除加 `maxRetries` / 重试与告警；随后连续两次 `npm.cmd test` 均为 **32/32**，无临时目录残留。
+
+---
+
+# 返工记录（Codex 验收反馈，2026-12-05）
+
+原提交：`1f992d7`。按反馈修 5 项，范围仍为 `fold.cjs` + `test/`（本轮未改 `package.json`）。
+
+## 1. 重放只作用于目标会话
+
+**问题**：`refresh()` 只要 `REPLAY` 非空就走重放分支，`stateBody()` 和 SSE 的 key 也只看全局 `REPLAY`。A 重放时请求 B，B 会被喂 A 的重放进度切片，并带上 `replay.on:true`。
+
+**修改**：
+
+- `refresh()`：新增 `isReplayTarget = REPLAY && REPLAY.sid === s.id`，只有重放目标会话走重放折叠；其他会话照常读写自己的实时缓存。
+- `finishState()`：给槽位记录 `slot.sessionId = s.id`，作为「这个状态属于哪个会话」的权威标记（不再依赖 `state.session.id` 的字符串）。
+- `stateBody()`：只有 `c.sessionId === REPLAY.sid` 才写 `replay` 信息，否则一律 `{on:false}`。
+- SSE tick：变化判据里的重放进度只在目标会话时参与 key；其他会话不会因为 A 的重放进度而产生推送。
+- 保留单实例 REPLAY，不做多窗口独立重放。
+
+**回归**：`重放只作用于目标会话：refresh、stateBody、SSE 对 B 保持实时`（真实 HTTP + `/events` 首帧，gzip 关闭取 identity）。
+
+## 2. 增量解帧不能只看帧数
+
+**问题**：`canAppend` 只比较帧数；日志被重写但帧数不变时会被当成追加，`from = E.frames` 直接跳过读取，继续沿用旧事件列表。
+
+**修改**：
+
+- `entry.events` 增加 `off`（已消费字节数）与 `sig`（前缀 SHA1）。
+- 追加判定改为：文件相同、帧数足够 **且** `hashPrefix(buf, E.off) === E.sig`；前缀不一致一律整份重读。
+- 整份重读时（`readFrom === 0`，包含重写/截断/重放期间重写）立即 `entry.folder = null; entry.folded = 0`，保证实时折叠器失效。
+- `wholeRead` 兜底路径保留旧 key、清空 `off/sig`，下次强制整份重读。
+
+**回归**：
+- `日志重写但帧数不变：必须重新折叠`（单帧 6 条 → 新的单帧 6 条）。
+- `重放期间日志重写：停止后实时折叠器必须失效`（重放中整份重写，停止后按新日志重建）。
+
+## 3. 读取失败不能把无效列表标记为有效缓存
+
+**问题**：`loadSessionEvents()` 先把空列表写进 `entry.events` 再抛「日志还是空的」；下一次带 `force` 的刷新命中 `E.key === key`，直接把空列表当有效事件返回，坏日志被折成「成功」的空状态。
+
+**修改**：把空日志 / 大文件写入中的校验移到 `entry.events` 提交**之前**；失败时不写缓存。重复读取仍会重新尝试并保持错误；日志恢复（key 变化）后正常读取。
+
+**回归**：`空日志重复读取保持错误，恢复后能重新读取`。
+
+## 4. `/calls` 不依赖事件里的 id 格式
+
+**问题**：`/calls` 用 `c.state.session.id` 去 `SESSIONS` 里查 entry；事件里的 id 与宿主目录 id 不一致（或格式不同）时查不到，工具调用恒为空。
+
+**修改**：改为用宿主已经解析出的会话身份 `pickSession().id` 取对应 entry，再读 `entry.events.list`。
+
+**回归**：`/calls 使用宿主解析的会话身份，不依赖事件里的 id 格式`（事件 id 故意写成 `opaque-event-id`，仍能取到调用）。
+
+## 5. 缓存容量校验与 LRU 顺序
+
+**问题**：`Math.max(1, Number(env))` 遇到 `abc` 会得到 `NaN`，比较永远为 false，上限实际失效；同一毫秒内的 `lastUsed` 相同，淘汰顺序不确定。
+
+**修改**：
+
+- `parseSessionCacheMax()`：只接受正整数；非数字、小数、0/负数、`Infinity`、空串一律回落到默认 8。
+- LRU 改用单调递增的 `SESSION_TICK` 作为访问序号，同一毫秒也能排出确定顺序。
+- 新增导出 `sessionCacheLimit()` 与 `parseSessionCacheMax()`（诊断/测试用）。
+
+**回归**：`缓存容量参数校验与确定性 LRU 淘汰`（非法值全部回落 8；上限 2 时触碰 B 后插入 D，淘汰最久未用的 C）。
+
+## 返工自测
+
+| 项 | 结果 |
+| --- | --- |
+| `node --test test/session-isolation.test.cjs` | **13 pass / 0 fail**（原 7 + 新增 6） |
+| `npm.cmd test` | **38 pass / 0 fail**（13 fold/notify + 13 isolation + 4 shot + 8 frontend，约 12.0s） |
+| `node build.cjs` | `web/index.html` 164055 字符、内联 5 个语言包；生成物无 diff |
+| `node check-docs.cjs` | 全部通过 |
+| 临时目录残留 | 0 |
+
+## 返工状态
+
+**待评审（返工后）**。需重启 DSH 后宿主改动才生效；本地提交见交付回复（未推送、未发布）。
+
+## 本轮新增风险
+
+- 追加检测会对已消费前缀做 SHA1 校验；大日志每次变化会多一次与文件前缀等长的哈希（14MB 约 10ms 量级），换来「帧数不变的重写」也能被识别。若后续觉得开销明显，可改为分块指纹，但不要再退回只比帧数。
