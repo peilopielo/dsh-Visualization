@@ -1,0 +1,105 @@
+# viz-2026-1204-session-isolation-01 · 宿主侧按会话隔离缓存
+
+## 任务 ID 与来源
+
+- 任务 ID：`viz-2026-1204-session-isolation-01`
+- 来源：用户粘贴的开发工单（2026-12-04）
+- 基线：`e3b90e6`（分支 `main`）+ 工作区已有的 AGENTS 文档改动（未纳入本次提交）
+
+## 用户目标
+
+把 `fold.cjs` 里全局共享的 `cache` / `EVENTS` / `FOLDER` / `FOLDED` 改成按会话独立管理，避免多个会话交替读取时互相串台、互相覆盖；同时给缓存加容量上限与淘汰，防止内存无限增长，并为后续多会话/壁纸场景留出正确的缓存语义。
+
+## 允许修改（工单授权）
+
+- `fold.cjs`
+- `test/` 下相关测试
+- `package.json`（仅测试命令）
+
+实际改动全部落在上述范围；`standalone/instrument.html`、`web/index.html`、`index.js`、`client.js` 未改，版本未动。
+
+## 必须保留
+
+- 自动跟随优先级（`pickSession` 的 CURRENT / VIEWED / AUTO / list[0]）与 `noteViewed` 行为。
+- 共享偏好（`~/.dsh/dsh-visualization-prefs.json`）与 `/prefs`。
+- 公开 HTTP 接口：`/state` `/events` `/prefs` `/notify` `/notify-test` `/focus` `/select` `/calls` `/replay` `/sessions`，以及 SSE gzip 流式推送。
+- zstd 多帧增量解帧与增量折叠：日志追加时只解新帧、只 push 新事件。
+- 重放语义：单实例 REPLAY、按虚拟时间切片、只整体折叠切片。
+
+## 实现
+
+### 1. 会话级缓存
+
+`SESSIONS: Map<sessionId, entry>`，每个 entry 自带：
+
+| 字段 | 作用 |
+| --- | --- |
+| `cache` | 实时状态 `{ key, at, state, error }` |
+| `events` | 解帧结果 `{ key, list, file, frames }` |
+| `folder` / `folded` | 该会话自己的增量折叠器与已折叠条数 |
+| `replay` | 重放结果，和实时缓存完全分开 |
+| `lastUsed` | LRU 依据 |
+
+原来的 `cache` / `EVENTS` / `FOLDER` / `FOLDED` 全局变量已移除。
+
+### 2. 容量与淘汰
+
+- `DSHVIZ_SESSION_CACHE_MAX`（默认 **8**，至少 1）限制同时缓存的会话数。
+- 每次访问更新 `lastUsed`，超过上限时淘汰最久未用的会话；只丢内存缓存，磁盘日志不动。
+- 淘汰后再次访问会重新解帧并从日志全量折叠，结果与淘汰前一致。
+- 正在访问的会话不会被自己触发淘汰（`evictSessions(keepId)`）。
+- 新增导出 `sessionCacheStats()`（诊断/测试用，只返回规模信息：事件数、帧数、folded、是否有实时/重放状态）。
+
+### 3. 失败隔离
+
+- 单人会话的 `statSync` / 解帧 / 折叠错误只写入该会话的 `cache.error`（保留它上一次的 `state`），不影响其他 entry。
+- 日志正在写入（大文件只解出个位数事件）与空日志仍按原有规则报错，不会被缓存成成功状态。
+- 坏日志修好后，文件 key 变化会自动重读并恢复。
+
+### 4. 重放隔离
+
+- 重放结果写 `entry.replay`，永不覆盖 `entry.cache` / `entry.folder`。
+- `/replay?action=stop` 与 `/select` 只清当前重放会话的 `replay`，实时缓存原样保留；停止后立即命中重放前的实时缓存对象。
+- `REPLAY` 仍是单实例（原有 UI 语义不变），新增 `REPLAY.sid` 用于定位要清哪个会话的重放缓存。
+
+### 5. 调用点适配
+
+- `/calls`：从当前会话的 `entry.events.list` 取数，不再读全局 `EVENTS`。
+- `/replay`：启动时用 `ensureSessionEvents()` 读当前会话事件；不再重置全局 cache。
+- `/select`：切换会话只退出重放并清重放缓存，不再清空全局缓存。
+- `/state`、`/events`、`/sessions` 的调用签名与返回字段不变。
+
+## 验收结果
+
+| 验收项 | 命令/用例 | 结果 |
+| --- | --- | --- |
+| A/B 交替读取 | `node --test test/session-isolation.test.cjs` | 7/7 通过 |
+| A 新增不影响 B | 同上：B 的缓存键、状态对象引用、统计 JSON 三重断言 | 通过 |
+| 异常日志隔离 | 坏 zstd 只让 D 返回 error，B 仍正常；修好后 D 恢复 | 通过 |
+| 缓存淘汰 + 重新折叠 | 上限 2，读 A/B/C 后只剩 B/C；重读 A 重新解出 10 条事件并按新日志重折 | 通过 |
+| 历史日志重写 | 帧数变少 → 整份重折，旧的 read/grep 不残留，只剩 present | 通过 |
+| 重放不污染实时缓存 | 重放中 `entry.replay` 与 `entry.cache` 并存；停止后命中重放前的实时缓存对象 | 通过 |
+| HTTP 接口 | `/state?session=A` 返回 A、`/state` 跟随 CURRENT | 通过 |
+| 原有全部测试 | `npm.cmd test` | **32 pass / 0 fail**（13 fold/notify + 7 isolation + 4 shot + 8 frontend，约 12.1s） |
+| 构建 | `node build.cjs` | `web/index.html` 164055 字符、内联 5 个语言包；`git status` 无生成物 diff |
+| 文档检查 | `node check-docs.cjs` | 全部通过 |
+
+## 交付物
+
+- 修改：`fold.cjs`（会话级缓存、LRU、失败隔离、重放隔离、调用点适配、`sessionCacheStats` 导出）
+- 修改：`package.json`（`test` / `test:host` 加入 `test/session-isolation.test.cjs`）
+- 新增：`test/session-isolation.test.cjs`（7 项回归，含临时假会话 A/B/C/D）
+- 本记录：`.dsh-handoff/viz-2026-1204-session-isolation-01.md`
+- 本地提交：见交付回复（未推送）
+
+## 未验证项与风险
+
+- **需重启 DSH 后生效**：`fold.cjs` 是宿主侧模块，插件不会重新求值已加载的 ESM；本次没有在会话内重启 DSH（会中断对话）。
+- 默认最多缓存 8 个会话；单个会话仍保留完整事件列表（增量折叠需要），大日志 × 8 的内存占用比原来只缓存 1 个会话高，可用 `DSHVIZ_SESSION_CACHE_MAX` 调小。
+- 重放仍是单实例，这是原有行为；多窗口同时重放不同会话不在本次范围。
+- 淘汰按 `Date.now()` 的 `lastUsed` 排序，同一毫秒内访问的多个会话淘汰顺序不保证稳定（不影响正确性）。
+- 测试用 fake `handle()` 验证 `/state` `/select` `/replay`，未启动真实 HTTP 服务；SSE gzip 路径未改动、未在本次重新压测。
+
+## 状态
+
+**待评审**（本地提交后停止，未推送、未发布）。

@@ -749,10 +749,15 @@ function fold(events) {
 }
 
 /* ---------------- 缓存 + 轮询 + 重放 ---------------- */
-let cache = { key: '', at: 0, state: null, error: null }
-let EVENTS = { key: '', list: [], file: '', frames: 0 }
+/* 每个会话一套：状态缓存、解帧结果、增量折叠器，互不影响。
+   SESSIONS 是 LRU：超过上限就淘汰最久未用的会话（只丢内存缓存，磁盘日志不动），
+   下次再看它会重新解帧/折叠。容量可用 DSHVIZ_SESSION_CACHE_MAX 调（默认 8）。 */
+const SESSION_CACHE_MAX = Math.max(1, Number(process.env.DSHVIZ_SESSION_CACHE_MAX || 8))
+const SESSIONS = new Map()
+
 /* REPLAY：把会话自己的历史按虚拟时钟快进播放
-   t0/t1 = 首末事件时间；elapsed = 已播放的真实毫秒；vtime = t0 + elapsed*speed */
+   t0/t1 = 首末事件时间；elapsed = 已播放的真实毫秒；vtime = t0 + elapsed*speed
+   重放结果单独放在 entry.replay，绝不覆盖实时缓存。 */
 let REPLAY = null
 
 function replayAdvance() {
@@ -786,9 +791,152 @@ function replayVTime() {
   return v
 }
 
-/* 增量折叠：日志只追加时，把新事件 push 进已有的折叠器，不必重扫全部历史 */
-let FOLDER = null
-let FOLDED = 0
+function newSessionEntry(id) {
+  return {
+    id: id,
+    cache: { key: '', at: 0, state: null, error: null },       /* 实时状态 */
+    events: { key: '', list: [], file: '', frames: 0 },        /* 解帧结果 */
+    folder: null,                                              /* 增量折叠器 */
+    folded: 0,                                                 /* 已 push 进 folder 的事件数 */
+    replay: null,                                              /* 重放结果（与实时分开） */
+    lastUsed: 0,
+  }
+}
+
+function sessionEntry(id) {
+  let e = SESSIONS.get(id)
+  if (!e) { e = newSessionEntry(id); SESSIONS.set(id, e) }
+  e.lastUsed = Date.now()
+  return e
+}
+
+/* 淘汰最久未用的会话；本次正在用的 keepId 不淘汰 */
+function evictSessions(keepId) {
+  if (SESSIONS.size <= SESSION_CACHE_MAX) return
+  const victims = Array.from(SESSIONS.values())
+    .filter(function (e) { return e.id !== keepId })
+    .sort(function (a, b) { return a.lastUsed - b.lastUsed })
+  while (SESSIONS.size > SESSION_CACHE_MAX && victims.length) {
+    SESSIONS.delete(victims.shift().id)
+  }
+}
+
+/* 测试/诊断用：每个会话缓存里有多少东西（不暴露内容） */
+function sessionCacheStats() {
+  return Array.from(SESSIONS.values()).map(function (e) {
+    return {
+      id: e.id, lastUsed: e.lastUsed,
+      events: e.events.list.length, frames: e.events.frames, folded: e.folded,
+      hasState: !!e.cache.state, hasReplay: !!e.replay,
+    }
+  })
+}
+
+/* 读日志 + 增量解帧；结果按会话记在 entry.events。
+   返回 { events, readFrom }：-1 = 命中缓存没读盘；0 = 整份重读；>0 = 只追加了后半段。 */
+function loadSessionEvents(entry, s, st, key) {
+  const E = entry.events
+  if (E.key === key) return { events: E.list, readFrom: -1 }
+  /* 日志是多帧追加的：只解「上次之后新追加的帧」，不必每次啃完 14MB */
+  const buf = fs.readFileSync(s.file)
+  const frames = zstdFrames(buf)
+  const heads = frames.length ? frames.map(function (f) { return f.start }) : [0]
+  const sameFile = E.file === s.file
+  const canAppend = sameFile && E.frames > 0 && heads.length >= E.frames
+  const from = canAppend ? E.frames : 0
+  const readFrom = from
+  const keep = canAppend ? E.list.length : 0
+  const list = canAppend ? E.list : []
+  if (!canAppend) list.length = 0
+  const chunks = []
+  let used = 0, parseFails = 0
+  for (let i = from; i < heads.length; i++) {
+    const stop = frames.length ? frames[i].end : buf.length
+    const seg = buf.slice(heads[i], stop)
+    try {
+      chunks.push(zlib.zstdDecompressSync(seg))
+      used++
+    } catch (e) {
+      break   /* 尾帧还没写完：停在这里，下次从这一帧继续 */
+    }
+  }
+  const text = chunks.length ? Buffer.concat(chunks).toString('utf8') : ''
+  for (const line of text.split('\n')) {
+    if (!line) continue
+    try { list.push(JSON.parse(line)) } catch (e) { parseFails++ }
+  }
+  let events = list
+  let wholeRead = false
+  /* 帧是按魔数切出来的，理论上可能切错。发现解析失败就整包再解一次，
+     取数量多的那一份 —— 宁可慢一次，也不静默丢事件。 */
+  if (parseFails > 0) {
+    try {
+      const whole = zlib.zstdDecompressSync(buf).toString('utf8')
+      const alt = []
+      for (const line of whole.split('\n')) {
+        if (!line) continue
+        try { alt.push(JSON.parse(line)) } catch (e) { }
+      }
+      if (alt.length > list.length) { events = alt; wholeRead = true }
+    } catch (e) { }
+  }
+  if (wholeRead) entry.events = { key: E.key, list: events, file: s.file, frames: 0 }
+  else entry.events = { key: key, list: events, file: s.file, frames: from + used }
+  /* 文件很大却只解析出个位数事件 = 撞上写入窗口，别缓存这次结果 */
+  if (events.length < 5 && st.size > 50000) throw new Error('会话日志正在写入（读到 ' + events.length + ' 条），稍后重试')
+  if (keep === 0 && events.length === 0) throw new Error('会话日志还是空的')
+  return { events: events, readFrom: wholeRead ? 0 : readFrom }
+}
+
+/* 收尾：压成 /state 的形状，写进对应槽位（实时 entry.cache / 重放 entry.replay） */
+function finishState(slot, S, s, st, count, isReplay, key) {
+  /* 压包体：页面只用得到这几个字段（args 走 /calls 按需拉） */
+  if (S.tools) {
+    S.tools = S.tools.map(function (x) {
+      return { name: x.name, t: x.t, ms: x.ms, ok: x.ok, turn: x.turn, step: x.step }
+    })
+  }
+  S.ok = true
+  S.bridge = { port: PORT, polledAt: Date.now(), file: path.basename(path.dirname(s.file)), bytes: st.size, events: count }
+  S.running = S.turnOpen || S.pending.size > 0
+  S.state = !S.turnOpen ? 'IDLE' : (S.pending.size ? 'TOOL'
+    : ((Date.now() - S.lastAssistant) < 4000 && !isReplay ? 'STREAMING' : 'THINKING'))
+  S.tps = (S.lastAssistant && S.prevAssistant && S.lastAssistant > S.prevAssistant)
+    ? Math.round(S.lastOut / Math.max(0.4, (S.lastAssistant - S.prevAssistant) / 1000)) : 0
+  S.ctxPct = S.ctxWin ? Math.min(1, S.ctxUsed / S.ctxWin) : 0
+  S.conc = concurrency(S.tools, 120000)
+  S.pendingIds = [...S.pending]
+  delete S.pending
+  slot.key = key
+  slot.at = Date.now()
+  slot.state = S
+  slot.error = null
+  return slot
+}
+
+/* 清掉当前重放会话的重放缓存；实时缓存原样保留 */
+function clearReplaySlot() {
+  if (!REPLAY || !REPLAY.sid) return
+  const e = SESSIONS.get(REPLAY.sid)
+  if (e) e.replay = null
+}
+
+/* 读某个会话的事件列表（重放启动/工具详情用）；失败只返回错误，不影响别的会话 */
+function ensureSessionEvents(sessionId) {
+  const s = sessionId ? (findById(sessionId) || pickSession()) : pickSession()
+  if (!s) return { id: null, events: [], error: '没有可用会话' }
+  if (!HAS_ZSTD) return { id: s.id, events: [], error: '这个运行环境不支持 zstd 解压（需要 Node ≥ 22.15）' }
+  const entry = sessionEntry(s.id)
+  evictSessions(s.id)
+  try {
+    const st = fs.statSync(s.file)
+    const key = s.id + ':' + st.size + ':' + st.mtimeMs
+    const loaded = loadSessionEvents(entry, s, st, key)
+    return { id: s.id, events: loaded.events, error: null }
+  } catch (e) {
+    return { id: s.id, events: [], error: String(e.message || e) }
+  }
+}
 
 function refresh(force, sessionId) {
   const s = sessionId ? (findById(sessionId) || pickSession()) : pickSession()
@@ -799,81 +947,37 @@ function refresh(force, sessionId) {
       else if (!fs.readdirSync(SESSIONS_ROOT).length) why = '会话目录是空的 —— 先在这个 profile 里跑一轮对话'
       else why = '这些会话里还没有可读的日志 —— 先跑一轮对话'
     } catch (e) { why = String(e.message || e) }
-    cache = { key: '', at: Date.now(), state: null, error: why }
-    return cache
+    return { key: '', at: Date.now(), state: null, error: why }
   }
   if (!HAS_ZSTD) {
-    cache = {
+    return {
       key: '', at: Date.now(), state: null,
       error: '这个运行环境不支持 zstd 解压（需要 Node ≥ 22.15），DSH VISUALIZATION 读不了会话日志。Node 版本：' +
         process.version,
     }
-    return cache
   }
-  const st = fs.statSync(s.file)
+
+  const entry = sessionEntry(s.id)
+  evictSessions(s.id)
+
+  let st
+  try { st = fs.statSync(s.file) } catch (e) {
+    const slot = REPLAY
+      ? (entry.replay = entry.replay || { key: '', at: 0, state: null, error: null })
+      : entry.cache
+    slot.at = Date.now()
+    slot.error = String(e.message || e)
+    return slot
+  }
   const key = s.id + ':' + st.size + ':' + st.mtimeMs
-  if (!force && key === cache.key && !REPLAY) return cache
-  try {
-    let events
-    let readFrom = -1          /* -1 = 没读盘（命中缓存）；0 = 整份重读；>0 = 只追加 */
-    if (EVENTS.key === key) events = EVENTS.list
-    else {
-      /* 日志是多帧追加的：只解「上次之后新追加的帧」，不必每次啃完 14MB */
-      const buf = fs.readFileSync(s.file)
-      const frames = zstdFrames(buf)
-      const heads = frames.length ? frames.map(function (f) { return f.start }) : [0]
-      const sameFile = EVENTS.file === s.file
-      const canAppend = sameFile && EVENTS.frames > 0 && heads.length >= EVENTS.frames
-      const from = canAppend ? EVENTS.frames : 0
-      readFrom = from
-      const keep = canAppend ? EVENTS.list.length : 0
-      const list = canAppend ? EVENTS.list : []
-      if (!canAppend) list.length = 0
-      const chunks = []
-      let used = 0, parseFails = 0
-      for (let i = from; i < heads.length; i++) {
-        const stop = frames.length ? frames[i].end : buf.length
-        const seg = buf.slice(heads[i], stop)
-        try {
-          chunks.push(zlib.zstdDecompressSync(seg))
-          used++
-        } catch (e) {
-          break   /* 尾帧还没写完：停在这里，下次从这一帧继续 */
-        }
-      }
-      const text = chunks.length ? Buffer.concat(chunks).toString('utf8') : ''
-      for (const line of text.split('\n')) {
-        if (!line) continue
-        try { list.push(JSON.parse(line)) } catch (e) { parseFails++ }
-      }
-      events = list
-      /* 帧是按魔数切出来的，理论上可能切错。发现解析失败就整包再解一次，
-         取数量多的那一份 —— 宁可慢一次，也不静默丢事件。 */
-      if (parseFails > 0) {
-        try {
-          const whole = zlib.zstdDecompressSync(buf).toString('utf8')
-          const alt = []
-          for (const line of whole.split('\n')) {
-            if (!line) continue
-            try { alt.push(JSON.parse(line)) } catch (e) { }
-          }
-          if (alt.length > list.length) {
-            events = alt
-            EVENTS = { key: EVENTS.key, list: alt, file: s.file, frames: 0 }
-            addLog && 0
-          }
-        } catch (e) { }
-      }
-      if (events !== list) { /* 已经换成整包结果 */ }
-      else EVENTS = { key, list: list, file: s.file, frames: from + used }
-      /* 文件很大却只解析出个位数事件 = 撞上写入窗口，别缓存这次结果 */
-      if (events.length < 5 && st.size > 50000) throw new Error('会话日志正在写入（读到 ' + events.length + ' 条），稍后重试')
-      if (keep === 0 && events.length === 0) throw new Error('会话日志还是空的')
-    }
-    /* 重放：只喂「虚拟时钟之前」的事件 */
-    let use = events
-    let vtime = 0
-    if (REPLAY) {
+
+  /* 重放：单独算、单独存，不碰实时 cache / folder，也不影响别的会话 */
+  if (REPLAY) {
+    entry.replay = entry.replay || { key: '', at: 0, state: null, error: null }
+    try {
+      const loaded = loadSessionEvents(entry, s, st, key)
+      const events = loaded.events
+      let use = events
       replayAdvance()
       if (REPLAY.mode === 'seq') {
         use = events.slice(0, REPLAY.idx + 1)
@@ -882,43 +986,37 @@ function refresh(force, sessionId) {
           if (typeof use[k].time === 'number') { vt = use[k].time; break }
         }
         REPLAY.vtime = vt
-        vtime = vt
       } else {
-        vtime = replayVTime()
-        use = events.filter((e) => typeof e.time !== 'number' || e.time <= vtime)
+        const vtime = replayVTime()
+        use = events.filter(function (e) { return typeof e.time !== 'number' || e.time <= vtime })
       }
+      const S = fold(use)                       /* 重放喂的是切片，只能整体折 */
+      return finishState(entry.replay, S, s, st, use.length, true, key)
+    } catch (e) {
+      entry.replay.key = key
+      entry.replay.at = Date.now()
+      entry.replay.error = String(e.message || e)
+      return entry.replay
     }
-    let S
-    if (REPLAY) {
-      S = fold(use)                       /* 重放喂的是切片，只能整体折 */
-    } else {
-      if (!FOLDER || FOLDED > events.length || readFrom === 0) { FOLDER = makeFolder(); FOLDED = 0 }
-      for (let i = FOLDED; i < events.length; i++) FOLDER.push(events[i])
-      FOLDED = events.length
-      S = FOLDER.result()
-    }
-  /* 压包体：页面只用得到这几个字段（args 走 /calls 按需拉） */
-  if (S.tools) {
-    S.tools = S.tools.map(function (x) {
-      return { name: x.name, t: x.t, ms: x.ms, ok: x.ok, turn: x.turn, step: x.step }
-    })
   }
-    S.ok = true
-    S.bridge = { port: PORT, polledAt: Date.now(), file: path.basename(path.dirname(s.file)), bytes: st.size, events: use.length }
-    S.running = S.turnOpen || S.pending.size > 0
-    S.state = !S.turnOpen ? 'IDLE' : (S.pending.size ? 'TOOL'
-      : ((Date.now() - S.lastAssistant) < 4000 && !REPLAY ? 'STREAMING' : 'THINKING'))
-    S.tps = (S.lastAssistant && S.prevAssistant && S.lastAssistant > S.prevAssistant)
-      ? Math.round(S.lastOut / Math.max(0.4, (S.lastAssistant - S.prevAssistant) / 1000)) : 0
-    S.ctxPct = S.ctxWin ? Math.min(1, S.ctxUsed / S.ctxWin) : 0
-    S.conc = concurrency(S.tools, 120000)
-    S.pendingIds = [...S.pending]
-    delete S.pending
-    cache = { key, at: Date.now(), state: S, error: null }
+
+  if (!force && key === entry.cache.key) return entry.cache
+  try {
+    const loaded = loadSessionEvents(entry, s, st, key)
+    const events = loaded.events
+    /* 增量折叠：同一份日志追加时接着 push；整份重读或日志缩短就重建 */
+    if (!entry.folder || entry.folded > events.length || loaded.readFrom === 0) {
+      entry.folder = makeFolder()
+      entry.folded = 0
+    }
+    for (let i = entry.folded; i < events.length; i++) entry.folder.push(events[i])
+    entry.folded = events.length
+    const S = entry.folder.result()
+    return finishState(entry.cache, S, s, st, events.length, false, key)
   } catch (e) {
-    cache = { key, at: Date.now(), state: cache.state, error: String(e.message || e) }
+    entry.cache = { key: key, at: Date.now(), state: entry.cache.state, error: String(e.message || e) }
+    return entry.cache
   }
-  return cache
 }
 
 /* ---------------- HTTP ---------------- */
@@ -1499,8 +1597,10 @@ function handle(req, res) {
   if (url === '/calls') {
     const tool = q.get('tool') || ''
     const lim = Math.min(40, Number(q.get('limit') || 8))
-    refresh(false)
-    const list = EVENTS.list || []
+    const cur = refresh(false)
+    const curId = cur && cur.state && cur.state.session && cur.state.session.id
+    const curEntry = curId ? SESSIONS.get(curId) : null
+    const list = curEntry ? curEntry.events.list : []
     const out = []
     for (let k = list.length - 1; k >= 0 && out.length < lim; k--) {
       const e = list[k]
@@ -1518,16 +1618,16 @@ function handle(req, res) {
   if (url === '/replay') {
     const act = q.get('action') || 'start'
     if (act === 'stop') {
+      clearReplaySlot()
       REPLAY = null
-      cache = { key: '', at: 0, state: null, error: null }
       json({ ok: true, replay: { on: false } })
       return
     }
     if (!REPLAY || act === 'start' || act === 'restart') {
       if (act === 'start' && !q.get('speed')) { /* 沿用已有速度 */ }
-      refresh(!REPLAY)
-      const list = EVENTS.list || []
-      if (!list.length) { json({ ok: false, error: '这个会话没有事件可重放' }); return }
+      const info = ensureSessionEvents(null)
+      const list = info.events || []
+      if (!list.length) { json({ ok: false, error: info.error || '这个会话没有事件可重放' }); return }
       const timed = list.filter((e) => typeof e.time === 'number')
       const t0 = timed.length ? timed[0].time : Date.now()
       const t1 = timed.length ? timed[timed.length - 1].time : t0
@@ -1535,7 +1635,7 @@ function handle(req, res) {
       const mode = q.get('mode') || (REPLAY ? REPLAY.mode : 'seq')
       const stepMs = Math.max(16, Math.min(3000, Number(q.get('step') || (REPLAY ? REPLAY.stepMs : 110)) || 110))
       REPLAY = {
-        mode, t0, t1, speed, stepMs, total: list.length, idx: 0,
+        sid: info.id, mode, t0, t1, speed, stepMs, total: list.length, idx: 0,
         playing: true, elapsed: 0, lastTick: Date.now(), vtime: t0
       }
     } else {
@@ -1546,7 +1646,6 @@ function handle(req, res) {
       const st = Number(q.get('step') || 0)
       if (st) REPLAY.stepMs = Math.max(16, Math.min(3000, st))
     }
-    cache = { key: '', at: 0, state: null, error: null }
     const c = refresh(true)
     const vt = replayVTime()
     json({
@@ -1567,9 +1666,9 @@ function handle(req, res) {
   /* 切换会话：?session=<id 或空=自动跟最新> */
   if (url === '/select') {
     const id = q.get('session') || ''
+    clearReplaySlot()                /* 换会话就退出重放；只清重放缓存 */
+    REPLAY = null
     CURRENT = id ? 'session-' + id.replace(/^session-/, '') : null
-    REPLAY = null                    /* 换会话就退出重放 */
-    cache = { key: '', at: 0, state: null, error: null }
     const c = refresh(true)
     json({ ok: !!c.state, current: c.state ? c.state.session : null, auto: !CURRENT, error: c.error })
     return
@@ -1588,5 +1687,6 @@ function handle(req, res) {
 module.exports = {
   startNotifier, notifyStats, notifierTick, readNotifyPrefs,
   handle, listSessions, pickSession, refresh, fold, makeFolder, childrenOf, followInfo, noteViewed, zstdFrames, unzstdAll,
+  sessionCacheStats,
   setOrigin, setPolicy, startHelper, helperPort, hasZstd: HAS_ZSTD,
 }
