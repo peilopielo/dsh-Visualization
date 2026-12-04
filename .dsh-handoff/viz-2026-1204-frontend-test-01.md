@@ -79,3 +79,53 @@
 ## 状态
 
 **待评审**（本地提交后停止，未推送）。
+
+---
+
+# 返工记录（Codex 验收反馈，2026-12-04）
+
+原提交：`7a7a4ac`。处理三项反馈，未改变原工单允许范围（`test/` + `standalone/shot.cjs` + `package.json`），本轮只动前两者。
+
+## 1. CDP 初始化 `timeout: Target.createTarget`
+
+**定位**：原 `launch()` 在初始化失败时直接 `throw`——既不杀子进程、也不删临时 profile；错误里只有一行 `timeout: Target.createTarget`，没有浏览器路径、失败阶段、进程状态或 stderr，无法判断是环境限制还是代码问题。
+
+**修改**（`standalone/shot.cjs`）：
+
+- 初始化五步（`Target.createTarget` → `attachToTarget` → `Page.enable` → `Runtime.enable` → `setDeviceMetricsOverride`）放进 try/catch；任一步失败先 `cleanup()` 再抛。
+- `cleanup()` 统一负责：kill 子进程、等退出（最多 3s）、重试删除临时 profile；正常 `close()` 复用同一函数。
+- 初始化错误现在包含：浏览器路径、失败阶段、已等待毫秒、进程状态（仍在运行 / 已退出及 code、signal）、stderr 最后 10 行、排查提示；`err.code` 区分 `BROWSER_INIT_TIMEOUT` / `BROWSER_INIT_EXITED`。
+- 新增 `SHOT_INIT_TIMEOUT_MS`（默认 15s，仅影响初始化）；`rawSend` 超时信息带方法名与等待时长。
+- 监听子进程 `error`（ENOENT 等），立即拒绝并清理，避免挂到超时。
+- **不绕过环境权限**：没有增加端口调试、放宽沙箱或其它绕过通道；错误文案明确这是“CDP/浏览器启动问题，不是页面断言失败”，提示在环境中放行浏览器进程或换到可运行环境。
+
+## 2. `window.__DRAWERR` 未被断言
+
+**定位**：页面 RAF 循环是 `try { draw() } catch (e) { if (DEBUG) window.__DRAWERR = ... }`，绘制异常被内部吞掉，不会触发 `window.onerror`，原有 JS 异常断言抓不到。
+
+**修改**（`test/frontend.test.cjs`）：
+
+- `assertPagePainted()` 增加两条断言：
+  1. `window.__draw` 必须存在——证明 `?debug=1` 调试面真的挂载，避免 `__DRAWERR` 断言空转；
+  2. `window.__DRAWERR` 必须为 `null`，否则失败并输出其内容。
+- 8 个用例结尾都会调用该断言，覆盖首屏、七环交互、设置、主题、窗口尺寸与错误状态之后的绘制。
+
+## 3. `launch()` / `openPage()` 初始化失败清理
+
+- `launch()` 失败清理见第 1 条（子进程 + profile 都在抛出前回收）。
+- `openPage()` 现在整段包 try/catch：视口设置、导航、等待首次渲染任一步失败，都会 `await page.close()` 关闭已启动的浏览器并删 profile，再把错误抛给用例；mock 服务仍由 `withPage` 的 finally 关闭。
+- 新增可选 `readyTimeout`，便于确定性复现“等待状态超时”的失败路径。
+
+## 返工自测证据
+
+| 场景 | 操作 | 实际结果 |
+| --- | --- | --- |
+| 初始化超时 | `SHOT_INIT_TIMEOUT_MS=1 node standalone/shot.cjs …` | 退出码 1；错误含浏览器路径、阶段 `Target.createTarget`、已等待 13ms、进程“仍在运行”、排查提示；运行前后 profile 数 7→7；无残留 msedge |
+| 浏览器立即退出 | `SHOT_BROWSER=C:\Windows\System32\whoami.exe node standalone/shot.cjs …` | 退出码 1；错误含 `code=1` 与 stderr 原文（`Invalid argument/option - '--headless=new'`）；无新增 profile / 进程 |
+| draw() 内部异常 | 临时副本注入 `window.__DRAWERR='模拟 draw 异常…'` | 用例失败并输出 `draw() 内部绘制异常（window.__DRAWERR）：模拟 draw 异常…`，同时生成 `shots/frontend/failure-empty.png`；临时副本与截图已删除 |
+| openPage 失败清理 | 临时副本追加探针：`openPage(server,{ready:'false',readyTimeout:300})` 期望 reject | 9/9 通过；新增临时 profile 0 个；残留浏览器 0 个 |
+| 完整验收 | `node build.cjs` / `npm.cmd test` / `node check-docs.cjs` / `npm.cmd run test:frontend` | 构建无 diff；21/21；全部通过；8/8 |
+
+## 返工状态
+
+**待评审（返工后）**。本地提交见交付回复（未推送、未发布）。

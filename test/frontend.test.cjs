@@ -26,42 +26,48 @@ async function openPage(server, opts) {
   const width = opts.width || 1600
   const height = opts.height || 1000
   const page = await launch({ width: width, height: height })
-  const errors = []
-  const consoleErrors = []
+  try {
+    const errors = []
+    const consoleErrors = []
 
-  page.on('Runtime.exceptionThrown', (p) => {
-    const d = p && p.exceptionDetails
-    errors.push(d ? ((d.exception && (d.exception.description || d.exception.value)) || d.text || 'unknown') : 'unknown')
-  })
-  page.on('Runtime.consoleAPICalled', (p) => {
-    if (p && p.type === 'error') {
-      consoleErrors.push((p.args || []).map((a) => a.value || a.description || '').join(' '))
+    page.on('Runtime.exceptionThrown', (p) => {
+      const d = p && p.exceptionDetails
+      errors.push(d ? ((d.exception && (d.exception.description || d.exception.value)) || d.text || 'unknown') : 'unknown')
+    })
+    page.on('Runtime.consoleAPICalled', (p) => {
+      if (p && p.type === 'error') {
+        consoleErrors.push((p.args || []).map((a) => a.value || a.description || '').join(' '))
+      }
+    })
+
+    /* 在页面脚本之前装好错误收集器：首帧异常也要被抓到 */
+    await page.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: [
+        'window.__TEST_ERRORS = [];',
+        "window.addEventListener('error', function (e) { window.__TEST_ERRORS.push('error: ' + (e.message || (e.error && e.error.message) || 'unknown')); });",
+        "window.addEventListener('unhandledrejection', function (e) { window.__TEST_ERRORS.push('rejection: ' + String((e.reason && (e.reason.stack || e.reason.message)) || e.reason)); });"
+      ].join('\n')
+    })
+
+    await page.setViewport(width, height)
+    await page.navigate(server.url + '/?debug=1')
+    await page.waitFor(opts.ready || 'window.__M && window.__M.ok === true', {
+      timeout: opts.readyTimeout || 10000,
+      label: '页面完成首次渲染'
+    })
+    await page.raf(2)
+
+    page.collectErrors = async function () {
+      let fromPage = []
+      try { fromPage = await page.evaluate('window.__TEST_ERRORS || []') } catch (e) { }
+      return Array.from(new Set(errors.concat(consoleErrors, fromPage || [])))
     }
-  })
-
-  /* 在页面脚本之前装好错误收集器：首帧异常也要被抓到 */
-  await page.send('Page.addScriptToEvaluateOnNewDocument', {
-    source: [
-      'window.__TEST_ERRORS = [];',
-      "window.addEventListener('error', function (e) { window.__TEST_ERRORS.push('error: ' + (e.message || (e.error && e.error.message) || 'unknown')); });",
-      "window.addEventListener('unhandledrejection', function (e) { window.__TEST_ERRORS.push('rejection: ' + String((e.reason && (e.reason.stack || e.reason.message)) || e.reason)); });"
-    ].join('\n')
-  })
-
-  await page.setViewport(width, height)
-  await page.navigate(server.url + '/?debug=1')
-  await page.waitFor(opts.ready || 'window.__M && window.__M.ok === true', {
-    timeout: 10000,
-    label: '页面完成首次渲染'
-  })
-  await page.raf(2)
-
-  page.collectErrors = async function () {
-    let fromPage = []
-    try { fromPage = await page.evaluate('window.__TEST_ERRORS || []') } catch (e) { }
-    return Array.from(new Set(errors.concat(consoleErrors, fromPage || [])))
+    return page
+  } catch (e) {
+    /* 初始化失败也要关掉已启动的浏览器、删掉临时 profile */
+    try { await page.close() } catch (e2) { }
+    throw e
   }
-  return page
 }
 
 /* 失败时留截图：先截图、再由调用方关页面 */
@@ -131,6 +137,14 @@ async function assertPagePainted(page, label) {
   assert.ok(info.rings && info.rings.w > 0 && info.rings.h > 0,
     label + '：.rings 尺寸为 0（坑表第 7 条），canvas 会直接停止绘制')
   assert.ok(info.text > 200, label + '：页面文字过少（' + info.text + ' 字符），疑似空白页')
+
+  /* draw() 内部的异常被 RAF 循环自己 catch 到 window.__DRAWERR，不会冒泡到 window.onerror，
+     所以必须单独断言；顺便确认 ?debug=1 的调试面真的挂上了，避免断言空转。 */
+  const dbg = await page.evaluate('!!(window.__draw && window.__M)')
+  assert.ok(dbg, label + '：调试面未挂载（需要 ?debug=1），无法检查 window.__DRAWERR')
+  const drawErr = await page.evaluate('window.__DRAWERR || null')
+  assert.strictEqual(drawErr, null,
+    label + '：draw() 内部绘制异常（window.__DRAWERR）：' + String(drawErr).split('\n')[0])
 }
 
 async function textOf(page, sel) {

@@ -9,6 +9,10 @@
 //
 // 同一个文件也导出 launch()：给 test/frontend.test.cjs 复用同一套 CDP 会话
 // （仍然是 Node 内置模块，零运行时依赖）。命令行行为与参数保持不变。
+//
+// 启动失败时（浏览器被环境限制、崩溃、不响应）会把「浏览器路径 / 失败阶段 / 耗时 /
+// 进程状态 / stderr」一起写进错误，并保证杀掉子进程、删掉临时 profile；
+// 排查看 SHOT_BROWSER、SHOT_INIT_TIMEOUT_MS 两个环境变量。
 'use strict'
 const { spawn } = require('node:child_process')
 const fs = require('node:fs')
@@ -37,7 +41,9 @@ async function launch(opts = {}) {
   const browser = opts.browser || findBrowser()
   if (!browser) throw new Error('no Edge/Chrome found（可用 SHOT_BROWSER 指定浏览器路径）')
 
+  const initTimeout = Math.max(1, Number(opts.initTimeout || process.env.SHOT_INIT_TIMEOUT_MS || 15000))
   const profile = opts.profile || fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-shot-'))
+  const startedAt = Date.now()
   const child = spawn(browser, [
     '--headless=new', '--disable-gpu', '--no-sandbox', '--hide-scrollbars', '--mute-audio',
     '--disable-extensions', '--no-first-run', '--no-default-browser-check',
@@ -46,8 +52,15 @@ async function launch(opts = {}) {
   ], { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] })
 
   const failures = []
+  const stderrLines = []
   child.stderr.on('data', (d) => {
     const s = String(d)
+    for (const line of s.split(/\r?\n/)) {
+      const t = line.trim()
+      if (!t) continue
+      stderrLines.push(t.slice(0, 300))
+      if (stderrLines.length > 40) stderrLines.shift()
+    }
     if (/FATAL|pipe|CDP/i.test(s)) failures.push(s.trim().slice(0, 200))
   })
 
@@ -57,6 +70,8 @@ async function launch(opts = {}) {
   let nextId = 1
   let exited = false
   let disposed = false
+  let exitInfo = null
+  let spawnError = null
 
   const emit = (method, params) => {
     const fns = listeners.get(method)
@@ -68,8 +83,12 @@ async function launch(opts = {}) {
     listeners.get(method).push(fn)
   }
 
-  function rawSend(method, params = {}, sessionId) {
-    if (exited) return Promise.reject(new Error('浏览器已退出：' + method))
+  function rawSend(method, params = {}, sessionId, timeoutMs) {
+    if (exited) {
+      return Promise.reject(new Error('浏览器已退出，无法发送 ' + method +
+        (exitInfo ? '（code=' + exitInfo.code + '，signal=' + exitInfo.signal + '）' : '')))
+    }
+    const wait = Math.max(1, Number(timeoutMs || 20000))
     const id = nextId++
     const msg = { id, method, params }
     if (sessionId) msg.sessionId = sessionId
@@ -77,9 +96,9 @@ async function launch(opts = {}) {
       const timer = setTimeout(() => {
         if (pending.has(id)) {
           pending.delete(id)
-          reject(new Error('timeout: ' + method))
+          reject(new Error('timeout: ' + method + '（' + wait + 'ms 无响应）'))
         }
-      }, 20000)
+      }, wait)
       pending.set(id, { resolve, reject, timer })
       try {
         child.stdio[3].write(JSON.stringify(msg) + '\0')
@@ -110,14 +129,71 @@ async function launch(opts = {}) {
     }
   })
 
-  child.on('exit', () => {
+  child.on('error', (e) => {
+    spawnError = e
     exited = true
     for (const [, p] of pending) {
       clearTimeout(p.timer)
-      p.reject(new Error('浏览器进程退出'))
+      p.reject(new Error('浏览器启动失败：' + e.message))
     }
     pending.clear()
   })
+
+  child.on('exit', (code, signal) => {
+    exited = true
+    exitInfo = { code: code, signal: signal }
+    for (const [, p] of pending) {
+      clearTimeout(p.timer)
+      p.reject(new Error('浏览器进程退出（code=' + code + '，signal=' + signal + '）'))
+    }
+    pending.clear()
+  })
+
+  /* 杀掉浏览器、等它退出、删掉临时 profile；启动失败与正常关闭共用 */
+  async function cleanup() {
+    if (disposed) return
+    disposed = true
+    /* 先挂退出监听再 kill：浏览器秒退时不会白等 3 秒 */
+    const waitExit = new Promise((r) => { if (exited) r(); else child.once('exit', r) })
+    try { child.kill() } catch (e) { }
+    await Promise.race([waitExit, sleep(3000)])
+    /* Windows 上浏览器子进程释放 profile 有延迟：删不掉就重试几次 */
+    for (let i = 0; i < 6; i++) {
+      try {
+        fs.rmSync(profile, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 })
+        break
+      } catch (e) { await sleep(150) }
+    }
+  }
+
+  /* 初始化失败的诊断：把环境问题与用例失败区分开 */
+  function initFailure(cause, stage, ms) {
+    const proc = exited
+      ? ('已退出' + (exitInfo ? '（code=' + exitInfo.code + '，signal=' + exitInfo.signal + '）' : ''))
+      : ('仍在运行，但未在 ' + initTimeout + 'ms 内回应')
+    const lines = [
+      '浏览器初始化失败：' + cause.message,
+      '  · 浏览器：' + browser,
+      '  · 失败阶段：' + stage,
+      '  · 已等待：' + ms + 'ms',
+      '  · 进程状态：' + proc,
+    ]
+    if (spawnError) lines.push('  · 启动错误：' + spawnError.message)
+    if (stderrLines.length) {
+      lines.push('  · stderr（最后 ' + Math.min(10, stderrLines.length) + ' 行）：\n    ' +
+        stderrLines.slice(-10).join('\n    '))
+    }
+    lines.push('  · 说明：这是 CDP/浏览器启动问题，不是页面断言失败。')
+    lines.push('  · 排查：确认该浏览器能以 --headless=new --remote-debugging-pipe 启动；' +
+      '若当前运行环境限制了子进程管道/远程调试（例如沙箱），请在环境中放行浏览器进程，' +
+      '或换到能运行浏览器的环境——不要绕过权限限制。')
+    lines.push('  · 可用 SHOT_BROWSER 指定浏览器、SHOT_INIT_TIMEOUT_MS 调整等待时间。')
+    const err = new Error(lines.join('\n'))
+    err.code = exited ? 'BROWSER_INIT_EXITED' : 'BROWSER_INIT_TIMEOUT'
+    err.stderr = stderrLines.slice()
+    err.exit = exitInfo
+    return err
+  }
 
   function waitForEvent(method, timeoutMs) {
     return new Promise((resolve, reject) => {
@@ -126,14 +202,28 @@ async function launch(opts = {}) {
     })
   }
 
-  /* 建目标 → attach（flatten）→ 开 Page/Runtime 域 */
-  const { targetId } = await rawSend('Target.createTarget', { url: 'about:blank' })
-  const { sessionId } = await rawSend('Target.attachToTarget', { targetId, flatten: true })
-  await rawSend('Page.enable', {}, sessionId)
-  await rawSend('Runtime.enable', {}, sessionId)
-  await rawSend('Emulation.setDeviceMetricsOverride', {
-    width, height, deviceScaleFactor: 1, mobile: false
-  }, sessionId)
+  /* 建目标 → attach（flatten）→ 开 Page/Runtime 域；任何一步失败都清理干净再抛 */
+  let stage = 'spawn'
+  let sessionId = null
+  try {
+    stage = 'Target.createTarget'
+    const target = await rawSend('Target.createTarget', { url: 'about:blank' }, undefined, initTimeout)
+    stage = 'Target.attachToTarget'
+    const attached = await rawSend('Target.attachToTarget', { targetId: target.targetId, flatten: true }, undefined, initTimeout)
+    sessionId = attached.sessionId
+    stage = 'Page.enable'
+    await rawSend('Page.enable', {}, sessionId, initTimeout)
+    stage = 'Runtime.enable'
+    await rawSend('Runtime.enable', {}, sessionId, initTimeout)
+    stage = 'Emulation.setDeviceMetricsOverride'
+    await rawSend('Emulation.setDeviceMetricsOverride', {
+      width, height, deviceScaleFactor: 1, mobile: false
+    }, sessionId, initTimeout)
+  } catch (e) {
+    const err = initFailure(e, stage, Date.now() - startedAt)
+    await cleanup()
+    throw err
+  }
 
   const page = {
     browser,
@@ -201,21 +291,7 @@ async function launch(opts = {}) {
       return fs.statSync(path.resolve(file)).size
     },
 
-    async close() {
-      if (disposed) return
-      disposed = true
-      /* 先挂退出监听再 kill：浏览器秒退时不会白等 3 秒 */
-      const waitExit = new Promise((r) => { if (exited) r(); else child.once('exit', r) })
-      try { child.kill() } catch (e) { }
-      await Promise.race([waitExit, sleep(3000)])
-      /* Windows 上浏览器子进程释放 profile 有延迟：删不掉就重试几次 */
-      for (let i = 0; i < 6; i++) {
-        try {
-          fs.rmSync(profile, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 })
-          break
-        } catch (e) { await sleep(150) }
-      }
-    },
+    close: cleanup,
   }
 
   return page
