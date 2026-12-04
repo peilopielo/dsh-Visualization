@@ -129,3 +129,45 @@
 ## 返工状态
 
 **待评审（返工后）**。本地提交见交付回复（未推送、未发布）。
+
+---
+
+# 返工记录（第 2 轮 · 临时目录清理安全，2026-12-04）
+
+原提交：`c70da0d`。本轮只改 `standalone/shot.cjs` 的清理逻辑与对应测试，不涉及 CDP 启动限制的环境问题。
+
+## 问题
+
+`cleanup()` 原来无条件 `fs.rmSync(profile)`，而 `profile = opts.profile || mkdtemp(...)`：调用方传入的外部浏览器配置目录也会被删除；删除失败被静默吞掉，看不出是否泄漏。
+
+## 修改（`standalone/shot.cjs`）
+
+- 记录 `ownsProfile = !opts.profile`：**只有本次 `mkdtemp` 创建的 profile 才进入删除分支**；外部传入的只关浏览器、绝不删除。
+- 删除前调用 `isSafeTempProfile()` 双重校验：`realpath` 后父目录必须等于系统临时目录、basename 必须匹配 `dsh-shot-*`、拒绝不存在/空路径/`..` 逃逸；不在受控范围就拒绝删除并报告。
+- 清理失败不再吞：`cleanup()` 返回 `{ profile, externalProfile, profileRemoved, error, warning }`，失败时 stderr 打印 `[shot] 临时目录清理失败：…`；`close()` 返回该结果，重复调用幂等。
+- profile 已经不存在时视为无需删除（`profileRemoved=true`），不误报。
+- CLI 的截图/取值流程与退出码不变；清理失败以 stderr 警告呈现。
+
+## 回归测试（`test/shot.test.cjs`，4 项）
+
+1. `isSafeTempProfile` 纯逻辑：合法目录 / 前缀不符 / 不存在 / 空路径 / 临时目录外 / `../` 逃逸。
+2. 自己创建的 profile：close 后删除，`error=null`、`profileRemoved=true`，重复 close 返回同一结果。
+3. 外部传入且路径看起来合法的 `dsh-shot-*`：close 后 sentinel 文件仍在，`externalProfile=true`、`profileRemoved=false`、无警告。
+4. 清理失败（Windows 上让子进程把 profile 作为 CWD，制造 EPERM）：返回 `error`/`warning`，stderr 含 `[shot] 临时目录清理失败`，目录仍在；非 Windows 跳过（本项目本身仅支持 Windows）。
+
+`package.json` 的 `test` 列表已加入 `test/shot.test.cjs`（仍只改测试命令）。
+
+## 第 2 轮自测
+
+| 项 | 结果 |
+| --- | --- |
+| `node --test test/shot.test.cjs` | 4/4 通过 |
+| `npm.cmd test` | **25 pass / 0 fail**（13 宿主 + 4 shot + 8 前端） |
+| `node check-docs.cjs` | 全部通过 |
+| CLI 冒烟 `node standalone/shot.cjs … 1200 800` | `OK … 556826 bytes`，exit 0 |
+| 初始化失败复验 `SHOT_INIT_TIMEOUT_MS=1` | exit 1；运行前后 profile 数 7→7；无残留浏览器 |
+| 测试运行后新增临时 profile / 残留占用进程 | 0 / 0 |
+
+## 第 2 轮状态
+
+**待评审（第 2 次返工后）**。本地提交见交付回复（未推送、未发布）。

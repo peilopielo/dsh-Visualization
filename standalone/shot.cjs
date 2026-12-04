@@ -13,6 +13,9 @@
 // 启动失败时（浏览器被环境限制、崩溃、不响应）会把「浏览器路径 / 失败阶段 / 耗时 /
 // 进程状态 / stderr」一起写进错误，并保证杀掉子进程、删掉临时 profile；
 // 排查看 SHOT_BROWSER、SHOT_INIT_TIMEOUT_MS 两个环境变量。
+//
+// 临时目录清理只针对 launch() 自己 mkdtemp 出来的 dsh-shot-*，且删前再做一次路径校验；
+// 调用方传入的 profile 只关闭浏览器、绝不删除，清理失败会走 stderr 并写进 close() 的返回值。
 'use strict'
 const { spawn } = require('node:child_process')
 const fs = require('node:fs')
@@ -33,6 +36,22 @@ function findBrowser() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
+/* 只接受「本次 mkdtemp 在系统临时目录里创建的 dsh-shot-*」。
+   路径先 realpath，避免 profile 被换成指向别处的 junction/symlink。 */
+function isSafeTempProfile(dir) {
+  if (!dir) return false
+  try {
+    const real = fs.realpathSync(dir)
+    const tmp = fs.realpathSync(os.tmpdir())
+    if (path.dirname(real).toLowerCase() !== tmp.toLowerCase()) return false
+    return /^dsh-shot-[A-Za-z0-9]+$/.test(path.basename(real))
+  } catch (e) { return false }
+}
+
+function reportCleanup(msg) {
+  try { console.error('[shot] ' + msg) } catch (e) { }
+}
+
 /* 启动一个 headless 浏览器 + 一个空白页面会话。
    返回的控制器上：send / on / evaluate / waitFor / raf / setViewport / navigate / screenshot / close。 */
 async function launch(opts = {}) {
@@ -42,7 +61,9 @@ async function launch(opts = {}) {
   if (!browser) throw new Error('no Edge/Chrome found（可用 SHOT_BROWSER 指定浏览器路径）')
 
   const initTimeout = Math.max(1, Number(opts.initTimeout || process.env.SHOT_INIT_TIMEOUT_MS || 15000))
-  const profile = opts.profile || fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-shot-'))
+  /* 外部传入的 profile 只借来跑浏览器，关掉就结束；只有自己 mkdtemp 的才允许删 */
+  const ownsProfile = !opts.profile
+  const profile = ownsProfile ? fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-shot-')) : path.resolve(String(opts.profile))
   const startedAt = Date.now()
   const child = spawn(browser, [
     '--headless=new', '--disable-gpu', '--no-sandbox', '--hide-scrollbars', '--mute-audio',
@@ -149,21 +170,58 @@ async function launch(opts = {}) {
     pending.clear()
   })
 
-  /* 杀掉浏览器、等它退出、删掉临时 profile；启动失败与正常关闭共用 */
+  /* 杀掉浏览器、等它退出；只有自己创建的临时 profile 才删，失败要明确报出来。
+     返回 { profile, externalProfile, profileRemoved, error, warning }，close() 也返回它。 */
+  let cleanupResult = null
   async function cleanup() {
-    if (disposed) return
+    if (disposed) return cleanupResult
     disposed = true
+    const result = {
+      profile: profile,
+      externalProfile: !ownsProfile,
+      profileRemoved: false,
+      error: null,
+      warning: '',
+    }
+    cleanupResult = result
+
     /* 先挂退出监听再 kill：浏览器秒退时不会白等 3 秒 */
     const waitExit = new Promise((r) => { if (exited) r(); else child.once('exit', r) })
     try { child.kill() } catch (e) { }
     await Promise.race([waitExit, sleep(3000)])
+
+    /* 外部传入的浏览器配置目录：只关浏览器，绝不删除 */
+    if (!ownsProfile) return result
+
+    /* 目录已经不在：没有可删的，不当作失败 */
+    if (!fs.existsSync(profile)) { result.profileRemoved = true; return result }
+
+    /* 双重保险：路径必须仍是系统临时目录下的 dsh-shot-*，否则拒绝删除并报告 */
+    if (!isSafeTempProfile(profile)) {
+      result.error = new Error('临时目录路径校验未通过，拒绝删除：' + profile)
+      result.warning = '临时目录清理失败（路径校验未通过，拒绝删除）：' + profile
+      reportCleanup(result.warning)
+      return result
+    }
+
     /* Windows 上浏览器子进程释放 profile 有延迟：删不掉就重试几次 */
     for (let i = 0; i < 6; i++) {
       try {
         fs.rmSync(profile, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 })
+        result.profileRemoved = true
+        result.error = null
         break
-      } catch (e) { await sleep(150) }
+      } catch (e) {
+        result.error = e
+        await sleep(150)
+      }
     }
+    if (!result.profileRemoved) {
+      result.warning = '临时目录清理失败：' + profile + '（' +
+        ((result.error && result.error.message) || '未知错误') + '）'
+      reportCleanup(result.warning)
+    }
+    return result
   }
 
   /* 初始化失败的诊断：把环境问题与用例失败区分开 */
@@ -342,4 +400,4 @@ async function main() {
 
 if (require.main === module) main()
 
-module.exports = { findBrowser, launch }
+module.exports = { findBrowser, launch, isSafeTempProfile }
