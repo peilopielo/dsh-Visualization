@@ -2,6 +2,8 @@
  *
  * 只做三件事：把 standalone/instrument.html 发给无头浏览器、按固定夹具回 `/state`
  * 与 `/events`、把页面会碰到的其它端点都答上（prefs / sessions / calls / select / replay）。
+ * 支持多会话夹具（states）、默认会话切换与推送，以及按会话延迟 /state 响应，
+ * 用来验证窗口隔离、旧响应不回写和 SSE 不重复。
  * 不读 ~/.dsh，也不改仓库文件，可以反复跑。
  */
 'use strict'
@@ -28,11 +30,9 @@ function readBody(req, limit) {
 
 function startServer(opts) {
   opts = opts || {}
-  const state = opts.state || { ok: false, error: '测试没有提供 /state 夹具' }
+  const states = opts.states ? Object.assign({}, opts.states) : null
+  const singleState = opts.state || { ok: false, error: '测试没有提供 /state 夹具' }
   const prefs = Object.assign({}, opts.prefs || {})
-  const requests = { state: 0, events: 0, sessions: 0, prefsGet: 0, prefsPost: 0, calls: 0, select: 0, replay: 0, other: 0 }
-  const prefsPosts = []
-  const sseClients = new Set()
   const sessions = opts.sessions || [{
     id: 'session-mock-0000-1111-2222-333333333333',
     ws: '--mock--',
@@ -40,6 +40,41 @@ function startServer(opts) {
     short: 'mock0000',
     mtime: Date.now()
   }]
+  let defaultSession = opts.defaultSession || (sessions[0] && sessions[0].id) || '__default__'
+  const delays = Object.assign({}, opts.delays || {})
+  const defaultDelay = Number(opts.stateDelayMs || 0)
+
+  const requests = {
+    state: 0, events: 0, sessions: 0, prefsGet: 0, prefsPost: 0,
+    calls: 0, select: 0, replay: 0, other: 0,
+    stateSessions: [], callQueries: [], replayQueries: [], selectSessions: []
+  }
+  const prefsPosts = []
+  const sseClients = new Set()
+  let sseOpened = 0, sseClosed = 0, sseMax = 0
+
+  function normSession(session) {
+    if (!session) return ''
+    if (!states) return session
+    if (states[session]) return session
+    const bare = String(session).replace(/^session-/, '')
+    for (const key of Object.keys(states)) {
+      if (key === session || key.replace(/^session-/, '') === bare) return key
+    }
+    return session
+  }
+
+  function stateFor(session) {
+    if (!states) return singleState
+    const key = normSession(session)
+    return states[key] || states[defaultSession] || Object.values(states)[0]
+  }
+
+  function delayFor(session) {
+    const key = normSession(session)
+    if (key && delays[key] != null) return Number(delays[key]) || 0
+    return defaultDelay
+  }
 
   const json = (res, obj, code) => {
     const body = Buffer.from(JSON.stringify(obj), 'utf8')
@@ -53,7 +88,10 @@ function startServer(opts) {
   }
 
   const server = http.createServer(async (req, res) => {
-    const url = String(req.url || '/').split('?')[0]
+    const full = String(req.url || '/')
+    const qi = full.indexOf('?')
+    const url = qi >= 0 ? full.slice(0, qi) : full
+    const q = new URLSearchParams(qi >= 0 ? full.slice(qi + 1) : '')
 
     if (url === '/' || url === '/index.html' || url === '/instrument.html') {
       fs.readFile(PAGE, (err, buf) => {
@@ -83,12 +121,15 @@ function startServer(opts) {
 
     if (url === '/state') {
       requests.state++
-      setTimeout(() => json(res, state), Number(opts.stateDelayMs || 0))
+      const session = q.get('session') || ''
+      requests.stateSessions.push(session)
+      setTimeout(() => json(res, stateFor(session)), delayFor(session))
       return
     }
 
     if (url === '/events') {
       requests.events++
+      const session = q.get('session') || ''
       res.writeHead(200, {
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-store',
@@ -97,14 +138,17 @@ function startServer(opts) {
       })
       res.write('retry: 1000\n\n')
       /* 与宿主 /events 一样：连上先推一份当前状态 */
-      res.write('data: ' + JSON.stringify(state) + '\n\n')
-      sseClients.add(res)
+      res.write('data: ' + JSON.stringify(stateFor(session)) + '\n\n')
+      const client = { res: res, session: session }
+      sseClients.add(client)
+      sseOpened++
+      if (sseClients.size > sseMax) sseMax = sseClients.size
       const ping = setInterval(() => {
         try { res.write(': ping\n\n') } catch (e) { }
       }, 15000)
       req.on('close', () => {
         clearInterval(ping)
-        sseClients.delete(res)
+        if (sseClients.delete(client)) sseClosed++
       })
       return
     }
@@ -126,24 +170,39 @@ function startServer(opts) {
 
     if (url === '/sessions') {
       requests.sessions++
-      json(res, { sessions: sessions, current: sessions[0] || null, auto: true })
+      json(res, {
+        sessions: sessions,
+        current: sessions.filter(function (s) { return s.id === defaultSession })[0] || sessions[0] || null,
+        auto: true
+      })
       return
     }
 
     if (url === '/calls') {
       requests.calls++
-      json(res, { tool: '', calls: [] })
+      const query = { tool: q.get('tool') || '', session: q.get('session') || '' }
+      requests.callQueries.push(query)
+      json(res, { tool: query.tool, calls: [] })
       return
     }
 
     if (url === '/select') {
       requests.select++
-      json(res, { ok: true, current: sessions[0] || null, auto: false })
+      const session = q.get('session') || ''
+      requests.selectSessions.push(session)
+      json(res, { ok: true, current: sessions[0] || null, auto: !session })
       return
     }
 
     if (url === '/replay') {
       requests.replay++
+      const query = {
+        action: q.get('action') || 'start',
+        session: q.get('session') || '',
+        mode: q.get('mode') || '',
+        step: q.get('step') || ''
+      }
+      requests.replayQueries.push(query)
       json(res, { ok: true, replay: { on: false } })
       return
     }
@@ -179,9 +238,27 @@ function startServer(opts) {
             })()
           })
         },
+        sseStats() {
+          return { opened: sseOpened, closed: sseClosed, active: sseClients.size, max: sseMax }
+        },
+        pushAll() {
+          for (const client of Array.from(sseClients)) {
+            try {
+              client.res.write('data: ' + JSON.stringify(stateFor(client.session)) + '\n\n')
+            } catch (e) { }
+          }
+          return sseClients.size
+        },
+        setDefault(sessionId) {
+          defaultSession = normSession(sessionId) || sessionId
+          return defaultSession
+        },
+        setDelay(sessionId, ms) {
+          delays[normSession(sessionId) || sessionId] = Number(ms) || 0
+        },
         close() {
-          for (const res of sseClients) {
-            try { res.end() } catch (e) { }
+          for (const client of Array.from(sseClients)) {
+            try { client.res.end() } catch (e) { }
           }
           sseClients.clear()
           try { server.closeAllConnections() } catch (e) { }

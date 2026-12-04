@@ -390,6 +390,7 @@ body.compact .dash{grid-template-columns:1fr}
     session: {}, bridge: {}, model: '—', provider: '', effort: '', modelHist: [],
     compactions: [], prunedTokens: 0, llmErrors: 0, lastError: '', retries: 0,
     sandbox: '', permission: '', planMode: false,
+    sessionKey: '',
     lastUpdate: 0, stale: false,
     /* 按"显示轮数"收窄后的数组，render 里赋值；先给空数组，免得 draw 在首帧读到 undefined */
     sSteps: [], sJobs: [], sTools: [], sLog: [], sStats: [],
@@ -508,11 +509,17 @@ body.compact .dash{grid-template-columns:1fr}
     log: [['all', '全部'], ['tool', '工具'], ['task', '任务'], ['session', '会话'], ['skill', '技能'], ['user', '用户']]
   };
 
-  /* 跟随宿主：/dsh-visualization/?session=<id> 时，state 只取那个会话 */
+  /* 每个窗口自己的会话绑定：手动选择只影响本窗口；空 = 自动跟随宿主。
+     ?session=<id> 是初始的窗口本地绑定（DSH 面板/书签带进来），不再写全局 CURRENT。 */
+  var WATCH = '';
+  try { WATCH = new URLSearchParams(location.search).get('session') || ''; } catch (e) { }
+  var DATA_GEN = 0;                 /* 数据代际：切换会话时 +1，旧响应一律丢弃 */
+  function fullWatchId() { return WATCH ? (/^session-/.test(WATCH) ? WATCH : 'session-' + WATCH) : ''; }
+  function reqSession() { return WATCH || (M && M.sessionKey) || (M && M.session && M.session.id) || ''; }
   function API_URL(base) {
-    var s = '';
-    try { s = new URLSearchParams(location.search).get('session') || '' } catch (e) { }
-    return s ? (base + '?session=' + encodeURIComponent(s)) : base;
+    var s = WATCH;
+    if (!s) return base;
+    return base + (base.indexOf('?') >= 0 ? '&' : '?') + 'session=' + encodeURIComponent(s);
   }
   function STATE_URL() { return API_URL('state'); }
 
@@ -708,8 +715,9 @@ body.compact .dash{grid-template-columns:1fr}
           (d.getMonth() + 1) + '/' + d.getDate() + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + '</option>';
       });
       sel.innerHTML = html;
-      sel.value = j.auto ? '' : ((j.current && j.current.id) || '');
-      sel.dataset.auto = j.auto ? '1' : '';
+      sel.value = fullWatchId();
+      if (sel.value !== fullWatchId()) sel.value = '';
+      sel.dataset.auto = WATCH ? '' : '1';
     }).catch(function () { });
   }
 
@@ -748,6 +756,7 @@ body.compact .dash{grid-template-columns:1fr}
     M.team = j.team || null;
     M.warn = j.warn || null;
       M.session = j.session || {}; M.bridge = j.bridge || {}; M.origin = j.origin || M.origin || ''; M.lastUpdate = Date.now();
+      M.sessionKey = j.sessionKey || '';
       M.model = j.model || '—';
     M.provider = j.provider || '';
     M.effort = j.effort || '';
@@ -769,42 +778,115 @@ body.compact .dash{grid-template-columns:1fr}
       } else { RP.on = false; }
       syncReplayUI();
       var sel = $('pick');
-      if (sel && document.activeElement !== sel) sel.value = j.autoFollow ? '' : (M.session.id || '');
+      if (sel && document.activeElement !== sel) {
+        sel.value = fullWatchId();
+        if (sel.value !== fullWatchId()) sel.value = '';
+      }
       render();
   }
 
-  function pull() {
+  function pull(gen) {
+    gen = (gen == null) ? DATA_GEN : gen;
+    if (gen !== DATA_GEN) return;
     fetch(STATE_URL(), { cache: 'no-store' }).then(function (r) { return r.json() })
-      .then(applyState)
+      .then(function (j) { if (gen === DATA_GEN) applyState(j) })
       .catch(function () {
+        if (gen !== DATA_GEN) return;
         fails++;
         M.ok = false; M.state = 'OFFLINE';
         if (fails > 1) render();
       });
   }
 
-  /* SSE：宿主那边变了才推一条；连不上就退回轮询 */
+  /* SSE：宿主那边变了才推一条；连不上就退回轮询。
+     每次切换会话/重连都带代际号：旧连接、旧轮询、旧响应都不能再写画面。 */
   var ES = null, esMiss = 0, pollTimer = 0;
-  function startPolling() {
-    if (pollTimer) return;
+  function stopData() {
+    if (ES) { try { ES.close() } catch (e) { } ES = null; }
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = 0; }
+  }
+  function startPolling(gen) {
+    gen = (gen == null) ? DATA_GEN : gen;
+    if (gen !== DATA_GEN || pollTimer) return;
     (function loop() {
-      pull();
+      if (gen !== DATA_GEN) return;
+      pull(gen);
+      if (gen !== DATA_GEN) return;
       pollTimer = setTimeout(loop, RP.on ? 160 : 900);
     })();
   }
-  function startStream() {
-    if (!window.EventSource) { startPolling(); return }
-    try { ES = new EventSource(API_URL('events')) } catch (e) { startPolling(); return }
-    ES.onmessage = function (ev) {
+  function startStream(gen) {
+    gen = (gen == null) ? DATA_GEN : gen;
+    if (gen !== DATA_GEN) return;
+    if (ES) { try { ES.close() } catch (e) { } ES = null; }
+    if (!window.EventSource) { startPolling(gen); return }
+    var es;
+    try { es = new EventSource(API_URL('events')) } catch (e) { startPolling(gen); return }
+    ES = es;
+    es.onmessage = function (ev) {
+      if (gen !== DATA_GEN || es !== ES) return;
       try { applyState(JSON.parse(ev.data)) } catch (e) { }
     };
-    ES.onopen = function () { esMiss = 0 };
-    ES.onerror = function () {
-      if (ES) { ES.close(); ES = null }
+    es.onopen = function () { if (gen === DATA_GEN && es === ES) esMiss = 0 };
+    es.onerror = function () {
+      if (gen !== DATA_GEN || es !== ES) return;
+      try { es.close() } catch (e) { }
+      if (ES === es) ES = null;
       esMiss++;
-      if (esMiss <= 2) setTimeout(startStream, 1500);
-      else startPolling();
+      if (esMiss <= 2) setTimeout(function () { if (gen === DATA_GEN) startStream(gen) }, 1500);
+      else startPolling(gen);
     };
+  }
+
+  function updateWatchUrl() {
+    try {
+      var u = new URL(location.href);
+      if (WATCH) u.searchParams.set('session', WATCH);
+      else u.searchParams.delete('session');
+      history.replaceState(null, '', u.pathname + u.search + u.hash);
+    } catch (e) { }
+  }
+
+  /* 切换中先把旧画面清空，避免旧会话的数据在等待新响应时还挂在屏幕上 */
+  function resetForSwitch() {
+    M.ok = false; M.state = 'OFFLINE'; M.err = '';
+    M.turn = 0; M.step = 0; M.turns = 0; M.turnOpen = false;
+    M.ctxPct = 0; M.ctxUsed = 0; M.ctxWin = 0; M.tps = 0;
+    M.tok = { in: 0, out: 0, cache: 0 };
+    M.tools = []; M.toolCount = 0; M.jobs = []; M.skills = []; M.log = [];
+    M.steps = []; M.turnsList = []; M.toolStats = []; M.ticks = [];
+    M.approvalsList = []; M.changes = []; M.delivs = [];
+    M.subs = []; M.team = null; M.warn = null; M.follow = null;
+    M.session = {}; M.sessionKey = ''; M.bridge = {}; M.model = '—'; M.provider = ''; M.effort = '';
+    M.modelHist = []; M.compactions = []; M.prunedTokens = 0; M.llmErrors = 0;
+    M.lastError = ''; M.retries = 0; M.sandbox = ''; M.permission = ''; M.planMode = false;
+    M.sSteps = []; M.sJobs = []; M.sTools = []; M.sLog = []; M.sStats = [];
+    RP.on = false; RP.playing = false; RP.done = false;
+    syncReplayUI();
+    render();
+  }
+
+  /* 手动切会话：只改本窗口的绑定；自动模式（空值）回到全局跟随 */
+  function switchSession(id) {
+    id = id || '';
+    if (id === WATCH) return;
+    var old = reqSession();
+    /* 只停本窗口自己的重放：带旧会话 id，宿主不会去动别的窗口 */
+    if (RP.on && old) replayCall('action=stop', old);
+    WATCH = id;
+    DATA_GEN++;
+    var gen = DATA_GEN;
+    stopData();
+    esMiss = 0; fails = 0;
+    updateWatchUrl();
+    var sel = $('pick');
+    if (sel) {
+      sel.value = fullWatchId();
+      if (sel.value !== fullWatchId()) sel.value = '';
+      sel.dataset.auto = WATCH ? '' : '1';
+    }
+    resetForSwitch();
+    startStream(gen);
   }
 
   /* ---------------- 表格 ---------------- */
@@ -2470,10 +2552,19 @@ body.compact .dash{grid-template-columns:1fr}
       pr.textContent = '';
     }
   }
-  function replayCall(qs) {
-    return fetch('/replay?' + qs, { cache: 'no-store' })
+  function replayCall(qs, sid) {
+    var s = (sid === undefined) ? reqSession() : sid;
+    var url = '/replay?' + qs + (s ? '&session=' + encodeURIComponent(s) : '');
+    var gen = DATA_GEN;
+    return fetch(url, { cache: 'no-store' })
       .then(function (r) { return r.json() })
-      .then(function () { return pull() })
+      .then(function (j) {
+        if (j && j.ok === false && j.error) {
+          var pr = $('rpProg');
+          if (pr) pr.textContent = j.error;
+        }
+        return pull(gen);
+      })
       .catch(function () { });
   }
 
@@ -2557,11 +2648,7 @@ body.compact .dash{grid-template-columns:1fr}
     var row = e.target && e.target.closest && e.target.closest('[data-sub]');
     if (!row) return;
     var id = row.getAttribute('data-sub');
-    try {
-      fetch('select?session=' + encodeURIComponent(id)).then(function () {
-        location.href = location.pathname + '?session=' + encodeURIComponent(id) + (DEBUG ? '&debug=1' : '');
-      });
-    } catch (err) { }
+    try { switchSession(id); } catch (err) { }
   });
 
   var teamBtn = $('teamBtn');
@@ -2670,7 +2757,7 @@ body.compact .dash{grid-template-columns:1fr}
     var expJson = $('expJson');
     if (expJson) expJson.addEventListener('click', function () {
       try {
-        fetch('state', { cache: 'no-store' }).then(function (r) { return r.json() }).then(function (j) {
+        fetch(STATE_URL(), { cache: 'no-store' }).then(function (r) { return r.json() }).then(function (j) {
           var a = document.createElement('a');
           a.download = 'dsh-visualization-state.json';
           a.href = URL.createObjectURL(new Blob([JSON.stringify(j, null, 2)], { type: 'application/json' }));
@@ -2829,7 +2916,10 @@ body.compact .dash{grid-template-columns:1fr}
 
   /* 工具的参数不进 /state（会把轮询放大），点开时按需拉 */
   function fetchCalls(name) {
-    fetch('/calls?tool=' + encodeURIComponent(name) + '&limit=6', { cache: 'no-store' })
+    var s = reqSession();
+    var url = '/calls?tool=' + encodeURIComponent(name) + '&limit=6' +
+      (s ? '&session=' + encodeURIComponent(s) : '');
+    fetch(url, { cache: 'no-store' })
       .then(function (r) { return r.json() })
       .then(function (j) {
         var box = $('dcalls'), sub = $('dsub');
@@ -2863,11 +2953,7 @@ body.compact .dash{grid-template-columns:1fr}
       if (it2 && it2.kind === 'team') return;
       if (it2 && it2.kind === 'sub' && it2.sub) {
         var sid = it2.sub.id;
-        try {
-          fetch('select?session=' + encodeURIComponent(sid)).then(function () {
-            location.href = location.pathname + '?session=' + encodeURIComponent(sid) + (DEBUG ? '&debug=1' : '');
-          });
-        } catch (err) { }
+        try { switchSession(sid); } catch (err) { }
         return;
       }
       if (it2) showDetail(it2, e.clientX, e.clientY);
@@ -2917,13 +3003,11 @@ body.compact .dash{grid-template-columns:1fr}
 
   var pickEl = $('pick');
   if (pickEl) pickEl.addEventListener('change', function (e) {
-    fetch('/select?session=' + encodeURIComponent(e.target.value || ''), { cache: 'no-store' })
-      .then(function () { return loadSessions() })
-      .then(function () { pull() })
-      .catch(function () { });
+    /* 手动选择只改本窗口；不再调用全局 /select */
+    switchSession(e.target.value || '');
   });
-  pull();
-  startStream();
+  pull(DATA_GEN);
+  startStream(DATA_GEN);
   requestAnimationFrame(function (ts) { last = ts; requestAnimationFrame(frame); });
 })();
 </script>

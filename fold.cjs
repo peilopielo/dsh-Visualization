@@ -806,6 +806,21 @@ function replayVTime() {
   return v
 }
 
+/* 给 /replay 的响应体用：单实例重放的状态快照（busy / stop 时也能告诉调用方现状） */
+function replaySnapshot() {
+  if (!REPLAY) return { on: false }
+  const vt = replayVTime()
+  return {
+    on: true, sid: REPLAY.sid, mode: REPLAY.mode, playing: REPLAY.playing,
+    speed: REPLAY.speed, stepMs: REPLAY.stepMs, idx: REPLAY.idx, total: REPLAY.total,
+    t0: REPLAY.t0, t1: REPLAY.t1, vtime: vt,
+    pct: REPLAY.mode === 'seq'
+      ? (REPLAY.total > 1 ? REPLAY.idx / (REPLAY.total - 1) : 0)
+      : (REPLAY.t1 > REPLAY.t0 ? (vt - REPLAY.t0) / (REPLAY.t1 - REPLAY.t0) : 0),
+    done: REPLAY.mode === 'seq' ? REPLAY.idx >= REPLAY.total - 1 : vt >= REPLAY.t1,
+  }
+}
+
 function newSessionEntry(id) {
   return {
     id: id,
@@ -972,8 +987,8 @@ function clearReplaySlot() {
 
 /* 读某个会话的事件列表（重放启动/工具详情用）；失败只返回错误，不影响别的会话 */
 function ensureSessionEvents(sessionId) {
-  const s = sessionId ? (findById(sessionId) || pickSession()) : pickSession()
-  if (!s) return { id: null, events: [], error: '没有可用会话' }
+  const s = sessionId ? findById(sessionId) : pickSession()
+  if (!s) return { id: sessionId || null, events: [], error: '会话不存在：' + String(sessionId || '') }
   if (!HAS_ZSTD) return { id: s.id, events: [], error: '这个运行环境不支持 zstd 解压（需要 Node ≥ 22.15）' }
   const entry = sessionEntry(s.id)
   evictSessions(s.id)
@@ -988,7 +1003,14 @@ function ensureSessionEvents(sessionId) {
 }
 
 function refresh(force, sessionId) {
-  const s = sessionId ? (findById(sessionId) || pickSession()) : pickSession()
+  /* 显式指定会话时只认它：找不到就报错，绝不回落到别的会话（窗口隔离的关键） */
+  let s = null
+  if (sessionId) {
+    s = findById(sessionId)
+    if (!s) return { key: '', at: Date.now(), state: null, error: '会话不存在：' + String(sessionId) }
+  } else {
+    s = pickSession()
+  }
   if (!s) {
     let why
     try {
@@ -1019,6 +1041,7 @@ function refresh(force, sessionId) {
       : entry.cache
     slot.at = Date.now()
     slot.error = String(e.message || e)
+    slot.sessionId = s.id
     return slot
   }
   const key = s.id + ':' + st.size + ':' + st.mtimeMs
@@ -1048,6 +1071,7 @@ function refresh(force, sessionId) {
       entry.replay.key = key
       entry.replay.at = Date.now()
       entry.replay.error = String(e.message || e)
+      entry.replay.sessionId = s.id
       return entry.replay
     }
   }
@@ -1066,7 +1090,10 @@ function refresh(force, sessionId) {
     const S = entry.folder.result()
     return finishState(entry.cache, S, s, st, events.length, false, key)
   } catch (e) {
-    entry.cache = { key: key, at: Date.now(), state: entry.cache.state, error: String(e.message || e) }
+    entry.cache = {
+      key: key, at: Date.now(), state: entry.cache.state,
+      error: String(e.message || e), sessionId: s.id
+    }
     return entry.cache
   }
 }
@@ -1211,6 +1238,8 @@ function childrenOfUncached(parentId) {
 
 function stateBody(c) {
   const body = c.state || { ok: false, error: c.error }
+  /* 宿主解析出的会话身份（目录 id），页面用它统一 /calls /replay 的目标 */
+  body.sessionKey = c.sessionId || ''
   body.autoFollow = !CURRENT
   try { body.follow = followInfo() } catch (e) { }
   /* 子智能体：派出去的分身（按 parentSession 关联，带缓存） */
@@ -1652,11 +1681,15 @@ function handle(req, res) {
   if (url === '/calls') {
     const tool = q.get('tool') || ''
     const lim = Math.min(40, Number(q.get('limit') || 8))
-    refresh(false)
-    /* 会话身份以宿主解析出的目录 id 为准，不依赖会话事件里 id 的字符串格式 */
-    const curSession = pickSession()
-    const curEntry = curSession ? SESSIONS.get(curSession.id) : null
-    const list = curEntry ? curEntry.events.list : []
+    const wanted = q.get('session') || ''
+    /* 显式会话只认它；找不到就返回空，绝不拿别的窗口的会话顶替 */
+    const target = wanted ? findById(wanted) : pickSession()
+    let list = []
+    if (target) {
+      refresh(false, target.id)
+      const entry = SESSIONS.get(target.id)
+      list = entry ? entry.events.list : []
+    }
     const out = []
     for (let k = list.length - 1; k >= 0 && out.length < lim; k--) {
       const e = list[k]
@@ -1670,20 +1703,52 @@ function handle(req, res) {
     return
   }
   /* 重放：把选中会话的历史按虚拟时钟快进
-     /replay?action=start|pause|resume|restart|stop&speed=50 */
+     /replay?action=start|pause|resume|restart|stop&speed=50&session=<id>
+     单实例：不同 session 的操作返回 busy，不打断正在重放的会话。 */
   if (url === '/replay') {
     const act = q.get('action') || 'start'
+    const rawSid = q.get('session') || ''
+    let targetSid = null
+    if (rawSid) {
+      const hit = findById(rawSid)
+      if (!hit) {
+        json({ ok: false, error: '会话不存在：' + rawSid, replay: replaySnapshot() })
+        return
+      }
+      targetSid = hit.id
+    } else if (REPLAY) {
+      targetSid = REPLAY.sid
+    } else {
+      const cur = pickSession()
+      targetSid = cur ? cur.id : null
+    }
+    if (!targetSid) {
+      json({ ok: false, error: '没有可用会话', replay: replaySnapshot() })
+      return
+    }
+
+    /* 其他会话正在重放：不 start / pause / resume / stop 它 */
+    if (REPLAY && REPLAY.sid !== targetSid) {
+      json({ ok: false, busy: true, error: '另一个会话正在重放（单实例）', replay: replaySnapshot() })
+      return
+    }
+
     if (act === 'stop') {
+      if (!REPLAY) { json({ ok: true, replay: { on: false } }); return }
       clearReplaySlot()
       REPLAY = null
       json({ ok: true, replay: { on: false } })
       return
     }
+
     if (!REPLAY || act === 'start' || act === 'restart') {
       if (act === 'start' && !q.get('speed')) { /* 沿用已有速度 */ }
-      const info = ensureSessionEvents(null)
+      const info = ensureSessionEvents(targetSid)
       const list = info.events || []
-      if (!list.length) { json({ ok: false, error: info.error || '这个会话没有事件可重放' }); return }
+      if (!list.length) {
+        json({ ok: false, error: info.error || '这个会话没有事件可重放', replay: replaySnapshot() })
+        return
+      }
       const timed = list.filter((e) => typeof e.time === 'number')
       const t0 = timed.length ? timed[0].time : Date.now()
       const t1 = timed.length ? timed[timed.length - 1].time : t0
@@ -1691,7 +1756,7 @@ function handle(req, res) {
       const mode = q.get('mode') || (REPLAY ? REPLAY.mode : 'seq')
       const stepMs = Math.max(16, Math.min(3000, Number(q.get('step') || (REPLAY ? REPLAY.stepMs : 110)) || 110))
       REPLAY = {
-        sid: info.id, mode, t0, t1, speed, stepMs, total: list.length, idx: 0,
+        sid: targetSid, mode, t0, t1, speed, stepMs, total: list.length, idx: 0,
         playing: true, elapsed: 0, lastTick: Date.now(), vtime: t0
       }
     } else {
@@ -1702,16 +1767,8 @@ function handle(req, res) {
       const st = Number(q.get('step') || 0)
       if (st) REPLAY.stepMs = Math.max(16, Math.min(3000, st))
     }
-    const c = refresh(true)
-    const vt = replayVTime()
-    json({
-      ok: !!c.state,
-      replay: {
-        on: true, playing: REPLAY.playing, speed: REPLAY.speed, t0: REPLAY.t0, t1: REPLAY.t1,
-        vtime: vt, pct: REPLAY.t1 > REPLAY.t0 ? (vt - REPLAY.t0) / (REPLAY.t1 - REPLAY.t0) : 0,
-        done: vt >= REPLAY.t1
-      }
-    })
+    const c = refresh(true, targetSid)
+    json({ ok: !!c.state, session: targetSid, replay: replaySnapshot() })
     return
   }
   /* 会话列表：跨工作区，最近写盘的在前 */
@@ -1719,11 +1776,10 @@ function handle(req, res) {
     json({ sessions: listSessions(40), current: (refresh(false).state || {}).session || null, auto: !CURRENT })
     return
   }
-  /* 切换会话：?session=<id 或空=自动跟最新> */
+  /* 切换会话：?session=<id 或空=自动跟最新>（全局跟随入口，保留给壁纸/旧客户端）
+     不再顺带停止重放 —— 重放由 /replay 按会话控制，避免窗口之间互相打断 */
   if (url === '/select') {
     const id = q.get('session') || ''
-    clearReplaySlot()                /* 换会话就退出重放；只清重放缓存 */
-    REPLAY = null
     CURRENT = id ? 'session-' + id.replace(/^session-/, '') : null
     const c = refresh(true)
     json({ ok: !!c.state, current: c.state ? c.state.session : null, auto: !CURRENT, error: c.error })
