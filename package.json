@@ -77,7 +77,9 @@
   },
   "scripts": {
     "build": "node build.cjs",
-    "test": "node --test"
+    "test": "node --test test/fold.test.cjs test/notify.test.cjs test/frontend.test.cjs",
+    "test:host": "node --test test/fold.test.cjs test/notify.test.cjs",
+    "test:frontend": "node --test test/frontend.test.cjs"
   },
   "repository": {
     "type": "git",
