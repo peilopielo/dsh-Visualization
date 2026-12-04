@@ -19,6 +19,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const A = 'session-aaaa1111-0000-0000-0000-000000000001'
 const B = 'session-bbbb2222-0000-0000-0000-000000000002'
 const C = 'session-cccc3333-0000-0000-0000-000000000003'
+const CHILD = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'   /* 子会话：裸 uuid，不带 session- 前缀 */
 
 function clone(o) { return JSON.parse(JSON.stringify(o)) }
 
@@ -63,7 +64,7 @@ async function openPage(server, session, opts) {
   const q = session ? '?session=' + encodeURIComponent(session) + '&debug=1' : '?debug=1'
   await page.setViewport(width, height)
   await page.navigate(server.url + '/' + q)
-  await page.waitFor('window.__M && window.__M.ok === true', { timeout: 10000, label: '页面首帧' })
+  await page.waitFor(opts.ready || 'window.__M && window.__M.ok === true', { timeout: 10000, label: '页面首帧' })
   await page.raf(2)
   return page
 }
@@ -75,6 +76,34 @@ async function pick(page, id) {
     s.dispatchEvent(new Event('change', { bubbles: true }));
     return s.value;
   })()`)
+}
+
+/* 点中工具环上的一个扇区，触发工具详情 */
+async function clickTool(page) {
+  const pt = await page.evaluate(`(function () {
+    var h = window.__HIT;
+    if (!h || !h.items) return null;
+    var items = h.items.filter(function (i) { return i.kind === 'tool'; });
+    for (var k = 0; k < items.length; k++) {
+      var it = items[k];
+      var a = (it.a0 + it.a1) / 2;
+      var x = h.ox + Math.cos(a) * it.r;
+      var y = h.oy + Math.sin(a) * it.r;
+      if (y > 80 && y < window.innerHeight - 80 && x > 40 && x < window.innerWidth - 460) {
+        return { x: x, y: y };
+      }
+    }
+    return null;
+  })()`)
+  assert.ok(pt, '应能在工具环上找到一个可点击点')
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y, button: 'none' })
+  await page.send('Input.dispatchMouseEvent', {
+    type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', buttons: 1, clickCount: 1
+  })
+  await page.send('Input.dispatchMouseEvent', {
+    type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', buttons: 0, clickCount: 1
+  })
+  return pt
 }
 
 async function titleOf(page) {
@@ -255,5 +284,170 @@ test('自动模式跟随默认会话，手动窗口不受影响', { timeout: 120
   } finally {
     await closeQuietly(autoPage, null)
     await closeQuietly(manualPage, server)
+  }
+})
+
+/* ---------------- 返工：异步响应代际、SSE/轮询顺序、子会话、重放控制 ---------------- */
+
+function replayOnState(id, title, turn) {
+  const s = makeState(id, title, turn)
+  const now = Date.now()
+  s.replay = {
+    on: true, mode: 'seq', playing: true, speed: 50, stepMs: 90,
+    idx: 1, total: 8, t0: now - 2000, t1: now + 2000,
+    vtime: now - 1000, pct: 0.1, done: false
+  }
+  return s
+}
+
+test('切换查看窗口不停止共享重放，回到该会话仍显示重放', { timeout: 120000 }, async () => {
+  const server = await startServer({
+    states: { [A]: replayOnState(A, '窗口 A', 1), [B]: makeState(B, '窗口 B', 2) },
+    sessions: SESSIONS, defaultSession: A
+  })
+  let page = null
+  try {
+    page = await openPage(server, A)
+    await waitFor(async () => (await page.evaluate("document.getElementById('rpProg').textContent")).indexOf('事件') >= 0,
+      'A 显示重放进度')
+
+    await pick(page, B)
+    await waitTitle(page, '窗口 B')
+    await sleep(250)
+    const stops = server.requests.replayQueries.filter((q) => q.action === 'stop')
+    assert.strictEqual(stops.length, 0, '切换查看窗口不应发送 stop')
+
+    await pick(page, A)
+    await waitTitle(page, '窗口 A')
+    await waitFor(async () => (await page.evaluate("document.getElementById('rpProg').textContent")).indexOf('事件') >= 0,
+      '回到 A 仍显示重放')
+    assert.deepStrictEqual(page.collectErrors(), [], '不应有 JS 异常')
+  } finally {
+    await closeQuietly(page, server)
+  }
+})
+
+test('重放冲突提示不会被下一次渲染清除', { timeout: 120000 }, async () => {
+  const server = await makeServer()
+  server.setReplayReply({
+    ok: false, busy: true, error: '另一个会话正在重放（单实例）',
+    replay: { on: true, sid: B, idx: 1, total: 8 }
+  })
+  let page = null
+  try {
+    page = await openPage(server, A)
+    await page.evaluate("document.getElementById('rpPlay').click()")
+    await waitFor(() => server.requests.replayQueries.length > 0, '重放请求')
+    await waitFor(async () => (await page.evaluate("document.getElementById('rpProg').textContent")).indexOf('另一个会话正在重放') >= 0,
+      '冲突提示出现')
+
+    /* 强制一次渲染：普通 render 不能把提示冲掉 */
+    server.pushAll()
+    await sleep(300)
+    const text = await page.evaluate("document.getElementById('rpProg').textContent")
+    assert.ok(text.indexOf('另一个会话正在重放') >= 0, '冲突提示应保留，实际：' + text)
+    assert.deepStrictEqual(page.collectErrors(), [], '不应有 JS 异常')
+  } finally {
+    await closeQuietly(page, server)
+  }
+})
+
+test('未确定会话身份时不发送重放请求', { timeout: 120000 }, async () => {
+  const server = await startServer({ state: { ok: false, error: '模拟不可读' } })
+  let page = null
+  try {
+    page = await openPage(server, '', { ready: "window.__M && window.__M.state === 'NO DATA'" })
+    assert.strictEqual(await page.evaluate('__M.sessionKey'), '')
+    await page.evaluate("document.getElementById('rpPlay').click()")
+    await waitFor(async () => (await page.evaluate("document.getElementById('rpProg').textContent")).indexOf('未确定当前会话') >= 0,
+      '未确定会话提示')
+    await sleep(200)
+    assert.strictEqual(server.requests.replayQueries.length, 0, '身份未知时不应发 /replay')
+    assert.deepStrictEqual(page.collectErrors(), [], '不应有 JS 异常')
+  } finally {
+    await closeQuietly(page, server)
+  }
+})
+
+test('切换会话清理旧工具详情，迟到的 /calls 响应被丢弃', { timeout: 120000 }, async () => {
+  const server = await makeServer()
+  server.setCallDelay(500)
+  let page = null
+  try {
+    page = await openPage(server, A)
+    await clickTool(page)
+    await waitFor(() => server.requests.callQueries.length > 0, '工具详情请求')
+    const q = server.requests.callQueries[0]
+    assert.strictEqual(q.session, A)
+
+    await pick(page, B)
+    await waitTitle(page, '窗口 B')
+    await sleep(700)
+
+    const detail = await page.evaluate(`(function () {
+      var e = document.getElementById('tdetail');
+      return { on: e.classList.contains('on'), html: e.innerHTML };
+    })()`)
+    assert.strictEqual(detail.on, false, '切换后详情卡应关闭')
+    assert.strictEqual(detail.html, '', '切换后详情卡内容应清空，不能被迟到响应写回')
+    assert.strictEqual(await titleOf(page), '窗口 B')
+    assert.deepStrictEqual(page.collectErrors(), [], '不应有 JS 异常')
+  } finally {
+    await closeQuietly(page, server)
+  }
+})
+
+test('自动跟随切换时迟到的旧 /state 响应不覆盖新状态', { timeout: 120000 }, async () => {
+  const server = await makeServer()
+  let page = null
+  try {
+    page = await openPage(server, '', { noEventSource: true })
+    await waitFor(() => server.requests.stateSessions.length >= 1, '初始轮询')
+
+    const before = server.requests.stateSessions.length
+    server.delayNextRequest(1200)
+    await waitFor(() => server.requests.stateSessions.length > before, '下一次轮询发出')
+    /* 这个请求的快照是 A；在它返回前把默认会话切到 B */
+    server.setDefault(B)
+
+    await waitTitle(page, '窗口 B')
+    await sleep(1500)   /* 等 A 的迟到响应到达 */
+    assert.strictEqual(await titleOf(page), '窗口 B', '迟到的 A 不能覆盖 B')
+    assert.strictEqual(await page.evaluate('__M.sessionKey'), B)
+    assert.deepStrictEqual(page.collectErrors(), [], '不应有 JS 异常')
+  } finally {
+    await closeQuietly(page, server)
+  }
+})
+
+test('查看子智能体会话不影响自动跟随', { timeout: 120000 }, async () => {
+  const childState = makeState(CHILD, '子智能体', 7)
+  const server = await startServer({
+    states: {
+      [A]: makeState(A, '窗口 A', 1),
+      [B]: makeState(B, '窗口 B', 2),
+      [CHILD]: childState
+    },
+    sessions: SESSIONS, defaultSession: A
+  })
+  let autoPage = null, childPage = null
+  try {
+    autoPage = await openPage(server, '')
+    childPage = await openPage(server, CHILD)
+    assert.strictEqual(await titleOf(autoPage), '窗口 A')
+    assert.strictEqual(await titleOf(childPage), '子智能体')
+    assert.strictEqual(await childPage.evaluate('__M.sessionKey'), CHILD)
+
+    server.setDefault(B)
+    server.pushAll()
+    await waitTitle(autoPage, '窗口 B')
+    await sleep(250)
+    assert.strictEqual(await titleOf(childPage), '子智能体', '子会话窗口不应被默认会话变化影响')
+    assert.strictEqual(server.requests.selectSessions.length, 0, '查看子会话不应调用全局 /select')
+    assert.deepStrictEqual(autoPage.collectErrors(), [], '自动窗口不应有 JS 异常')
+    assert.deepStrictEqual(childPage.collectErrors(), [], '子会话窗口不应有 JS 异常')
+  } finally {
+    await closeQuietly(autoPage, null)
+    await closeQuietly(childPage, server)
   }
 })

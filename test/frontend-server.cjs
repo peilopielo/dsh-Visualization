@@ -43,6 +43,11 @@ function startServer(opts) {
   let defaultSession = opts.defaultSession || (sessions[0] && sessions[0].id) || '__default__'
   const delays = Object.assign({}, opts.delays || {})
   const defaultDelay = Number(opts.stateDelayMs || 0)
+  let nextDelay = 0
+  let callDelay = Number(opts.callDelay || 0)
+  let replayReply = opts.replayReply
+    ? JSON.parse(JSON.stringify(opts.replayReply))
+    : { ok: true, replay: { on: false } }
 
   const requests = {
     state: 0, events: 0, sessions: 0, prefsGet: 0, prefsPost: 0,
@@ -71,6 +76,7 @@ function startServer(opts) {
   }
 
   function delayFor(session) {
+    if (nextDelay) { const d = nextDelay; nextDelay = 0; return d }
     const key = normSession(session)
     if (key && delays[key] != null) return Number(delays[key]) || 0
     return defaultDelay
@@ -123,7 +129,9 @@ function startServer(opts) {
       requests.state++
       const session = q.get('session') || ''
       requests.stateSessions.push(session)
-      setTimeout(() => json(res, stateFor(session)), delayFor(session))
+      /* 载荷在请求开始时快照；延迟模拟的是"旧响应晚到" */
+      const payload = stateFor(session)
+      setTimeout(() => json(res, payload), delayFor(session))
       return
     }
 
@@ -182,7 +190,9 @@ function startServer(opts) {
       requests.calls++
       const query = { tool: q.get('tool') || '', session: q.get('session') || '' }
       requests.callQueries.push(query)
-      json(res, { tool: query.tool, calls: [] })
+      const reply = { tool: query.tool, calls: [] }
+      if (callDelay) setTimeout(() => json(res, reply), callDelay)
+      else json(res, reply)
       return
     }
 
@@ -203,7 +213,7 @@ function startServer(opts) {
         step: q.get('step') || ''
       }
       requests.replayQueries.push(query)
-      json(res, { ok: true, replay: { on: false } })
+      json(res, JSON.parse(JSON.stringify(replayReply)))
       return
     }
 
@@ -255,6 +265,15 @@ function startServer(opts) {
         },
         setDelay(sessionId, ms) {
           delays[normSession(sessionId) || sessionId] = Number(ms) || 0
+        },
+        delayNextRequest(ms) {
+          nextDelay = Number(ms) || 0
+        },
+        setCallDelay(ms) {
+          callDelay = Number(ms) || 0
+        },
+        setReplayReply(reply) {
+          replayReply = JSON.parse(JSON.stringify(reply))
         },
         close() {
           for (const client of Array.from(sseClients)) {

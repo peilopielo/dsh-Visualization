@@ -1403,13 +1403,20 @@ window.__I18N.hi = {
       render();
   }
 
+  /* 请求顺序：自动跟随切换没有 DATA_GEN 变化，用单调序号保证旧的 /state 响应不能盖住新推送 */
+  var POLL_SEQ = 0, LAST_APPLIED_SEQ = 0;
   function pull(gen) {
     gen = (gen == null) ? DATA_GEN : gen;
     if (gen !== DATA_GEN) return;
+    var seq = ++POLL_SEQ;
     fetch(STATE_URL(), { cache: 'no-store' }).then(function (r) { return r.json() })
-      .then(function (j) { if (gen === DATA_GEN) applyState(j) })
+      .then(function (j) {
+        if (gen !== DATA_GEN || seq <= LAST_APPLIED_SEQ) return;
+        LAST_APPLIED_SEQ = seq;
+        applyState(j);
+      })
       .catch(function () {
-        if (gen !== DATA_GEN) return;
+        if (gen !== DATA_GEN || seq <= LAST_APPLIED_SEQ) return;
         fails++;
         M.ok = false; M.state = 'OFFLINE';
         if (fails > 1) render();
@@ -1443,7 +1450,11 @@ window.__I18N.hi = {
     ES = es;
     es.onmessage = function (ev) {
       if (gen !== DATA_GEN || es !== ES) return;
-      try { applyState(JSON.parse(ev.data)) } catch (e) { }
+      try {
+        var j = JSON.parse(ev.data);
+        LAST_APPLIED_SEQ = ++POLL_SEQ;   /* 推送比任何在途轮询都新 */
+        applyState(j);
+      } catch (e) { }
     };
     es.onopen = function () { if (gen === DATA_GEN && es === ES) esMiss = 0 };
     es.onerror = function () {
@@ -1480,6 +1491,12 @@ window.__I18N.hi = {
     M.lastError = ''; M.retries = 0; M.sandbox = ''; M.permission = ''; M.planMode = false;
     M.sSteps = []; M.sJobs = []; M.sTools = []; M.sLog = []; M.sStats = [];
     RP.on = false; RP.playing = false; RP.done = false;
+    /* 切会话时把旧会话的详情卡、悬浮提示、连线和动画状态一起清掉 */
+    if (detEl) { detEl.innerHTML = ''; detEl.classList.remove('on'); }
+    try { hideTip(); } catch (e) { }
+    CHAIN_PREV = [];
+    HIT.items = [];
+    M.turnEndAt = 0; M.turnEndShown = 0;
     syncReplayUI();
     render();
   }
@@ -1488,9 +1505,6 @@ window.__I18N.hi = {
   function switchSession(id) {
     id = id || '';
     if (id === WATCH) return;
-    var old = reqSession();
-    /* 只停本窗口自己的重放：带旧会话 id，宿主不会去动别的窗口 */
-    if (RP.on && old) replayCall('action=stop', old);
     WATCH = id;
     DATA_GEN++;
     var gen = DATA_GEN;
@@ -3152,6 +3166,19 @@ window.__I18N.hi = {
   })();
   loadSessions();
   var RPSTEPS = [300, 160, 90, 40], rpStepI = 2;   /* 每条事件之间隔多少毫秒：越小越快 */
+  var RP_NOTICE = '', RP_NOTICE_AT = 0, RP_NOTICE_T = 0;
+  function setReplayNotice(msg) {
+    RP_NOTICE = String(msg || '');
+    RP_NOTICE_AT = Date.now();
+    if (RP_NOTICE_T) { clearTimeout(RP_NOTICE_T); RP_NOTICE_T = 0; }
+    if (RP_NOTICE) {
+      RP_NOTICE_T = setTimeout(function () {
+        RP_NOTICE_T = 0;
+        if (Date.now() - RP_NOTICE_AT >= 5500) { RP_NOTICE = ''; syncReplayUI(); }
+      }, 6000);
+    }
+    syncReplayUI();
+  }
   function syncReplayUI() {
     var b = $('rpPlay'), s = $('rpSpeed'), l = $('rpLive'), pr = $('rpProg');
     if (!b) return;
@@ -3169,18 +3196,29 @@ window.__I18N.hi = {
       l.style.display = 'none';
       pr.textContent = '';
     }
+    /* 冲突提示单独占位：下一次 render/拉取不能把它冲掉，最多保留 8 秒 */
+    var notice = (RP_NOTICE && (Date.now() - RP_NOTICE_AT) < 8000) ? RP_NOTICE : '';
+    if (notice) { pr.textContent = notice; pr.title = notice; }
+    else pr.title = '';
   }
   function replayCall(qs, sid) {
     var s = (sid === undefined) ? reqSession() : sid;
-    var url = 'replay?' + qs + (s ? '&session=' + encodeURIComponent(s) : '');
+    /* 身份未确定时不要发无目标请求，避免宿主按全局会话去操作别人的重放 */
+    if (!s) {
+      setReplayNotice('未确定当前会话，暂不能操作重放');
+      return Promise.resolve();
+    }
     var gen = DATA_GEN;
+    var url = 'replay?' + qs + '&session=' + encodeURIComponent(s);
     return fetch(url, { cache: 'no-store' })
       .then(function (r) { return r.json() })
       .then(function (j) {
+        if (gen !== DATA_GEN) return;
         if (j && j.ok === false && j.error) {
-          var pr = $('rpProg');
-          if (pr) pr.textContent = j.error;
+          setReplayNotice(j.error);
+          return;
         }
+        setReplayNotice('');
         return pull(gen);
       })
       .catch(function () { });
@@ -3535,13 +3573,15 @@ window.__I18N.hi = {
   /* 工具的参数不进 /state（会把轮询放大），点开时按需拉 */
   function fetchCalls(name) {
     var s = reqSession();
+    var gen = DATA_GEN;
     var url = 'calls?tool=' + encodeURIComponent(name) + '&limit=6' +
       (s ? '&session=' + encodeURIComponent(s) : '');
     fetch(url, { cache: 'no-store' })
       .then(function (r) { return r.json() })
       .then(function (j) {
+        if (gen !== DATA_GEN) return;              /* 切会话后旧详情响应直接丢弃 */
         var box = $('dcalls'), sub = $('dsub');
-        if (!box) return;
+        if (!box || !detEl || !detEl.classList.contains('on')) return;
         var cs = j.calls || [];
         if (sub) sub.textContent = '最近 ' + cs.length + ' 次调用';
         box.innerHTML = cs.map(function (c) {
@@ -3552,6 +3592,7 @@ window.__I18N.hi = {
         }).join('') || '<div class="cmd" style="color:var(--dim)">—</div>';
       })
       .catch(function () {
+        if (gen !== DATA_GEN) return;
         var box = $('dcalls');
         if (box) box.innerHTML = '<div class="cmd" style="color:var(--dim)">读不到调用记录</div>';
       });

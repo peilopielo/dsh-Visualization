@@ -187,6 +187,19 @@ function findById(id) {
   return null
 }
 
+/* 显式会话解析：主会话目录（session-*）和子会话目录（裸 uuid）都要认。
+   返回带前缀的 id（主会话）或裸 id（子会话），与 SESSIONS 的 key 一致。 */
+function resolveSession(id) {
+  const raw = String(id || '').replace(/^session-/, '')
+  if (!raw) return null
+  const hit = locateAnySession(id)
+  if (!hit) return null
+  return {
+    id: hit.isChild ? raw : 'session-' + raw,
+    ws: hit.ws, file: hit.file, mtime: hit.mtime, isChild: !!hit.isChild
+  }
+}
+
 /* 自动跟随的"粘性"状态：
    - AUTO.id  当前跟随的会话
    - AUTO.liveAt 它最后一次有写入的时间
@@ -987,7 +1000,7 @@ function clearReplaySlot() {
 
 /* 读某个会话的事件列表（重放启动/工具详情用）；失败只返回错误，不影响别的会话 */
 function ensureSessionEvents(sessionId) {
-  const s = sessionId ? findById(sessionId) : pickSession()
+  const s = sessionId ? resolveSession(sessionId) : pickSession()
   if (!s) return { id: sessionId || null, events: [], error: '会话不存在：' + String(sessionId || '') }
   if (!HAS_ZSTD) return { id: s.id, events: [], error: '这个运行环境不支持 zstd 解压（需要 Node ≥ 22.15）' }
   const entry = sessionEntry(s.id)
@@ -1006,7 +1019,7 @@ function refresh(force, sessionId) {
   /* 显式指定会话时只认它：找不到就报错，绝不回落到别的会话（窗口隔离的关键） */
   let s = null
   if (sessionId) {
-    s = findById(sessionId)
+    s = resolveSession(sessionId)
     if (!s) return { key: '', at: Date.now(), state: null, error: '会话不存在：' + String(sessionId) }
   } else {
     s = pickSession()
@@ -1683,7 +1696,7 @@ function handle(req, res) {
     const lim = Math.min(40, Number(q.get('limit') || 8))
     const wanted = q.get('session') || ''
     /* 显式会话只认它；找不到就返回空，绝不拿别的窗口的会话顶替 */
-    const target = wanted ? findById(wanted) : pickSession()
+    const target = wanted ? resolveSession(wanted) : pickSession()
     let list = []
     if (target) {
       refresh(false, target.id)
@@ -1710,7 +1723,7 @@ function handle(req, res) {
     const rawSid = q.get('session') || ''
     let targetSid = null
     if (rawSid) {
-      const hit = findById(rawSid)
+      const hit = resolveSession(rawSid)
       if (!hit) {
         json({ ok: false, error: '会话不存在：' + rawSid, replay: replaySnapshot() })
         return

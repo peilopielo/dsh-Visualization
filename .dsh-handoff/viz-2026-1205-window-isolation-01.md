@@ -100,3 +100,75 @@
 ## 状态
 
 **待评审**（本地提交后停止，未推送、未发布）。
+
+---
+
+# 返工记录（Codex 验收反馈，2026-12-05）
+
+原提交：`2259b39`。本轮修 4 项：异步响应代际、SSE/轮询顺序、子会话解析、重放控制。
+
+## 1. `fetchCalls` / `replayCall` 的代际校验与切换清理
+
+- `fetchCalls` 在发起时记录 `DATA_GEN`；响应回来时若代际已变、或详情卡已关闭，直接丢弃，不往 `#dcalls` 里写旧会话的数据。
+- `replayCall` 同样记录代际：迟到的重放响应不会改提示文案或触发 `pull`；除成功外的错误统一走「重放提示」通道。
+- `resetForSwitch()` 额外清理：关闭并清空 `#tdetail`、收起 `#tip`、清空 `CHAIN_PREV`、`HIT.items`、`M.turnEndAt/turnEndShown`，避免旧会话的详情、悬浮提示和完成动画残留到新会话。
+
+## 2. SSE 与轮询的响应顺序
+
+- 页面新增 `POLL_SEQ` / `LAST_APPLIED_SEQ`：
+  - 每次 `/state` 请求分配单调序号，只有 `seq > LAST_APPLIED_SEQ` 才应用（迟到响应丢弃）；
+  - 每条 SSE 消息应用时 `LAST_APPLIED_SEQ = ++POLL_SEQ`，使任何更早发出的在途轮询失效。
+- 这套顺序与 `DATA_GEN` 独立：自动跟随切换（没有手动切换、`DATA_GEN` 不变）时，旧 `/state` 也不会覆盖新推送。
+- 轮询失败同样做序号/代际校验，迟到的失败不会把新状态改成 OFFLINE。
+
+## 3. 子智能体跳转与显式会话解析
+
+- 新增宿主 `resolveSession(id)`：同时识别主会话目录（`session-*`）与子会话目录（裸 uuid），返回与 `SESSIONS` 一致的 id；`refresh`、`ensureSessionEvents`、`/calls`、`/replay` 的显式会话都改用它。
+- 页面子智能体点击仍走窗口本地 `switchSession(sid)`，不调用 `/select`、不写全局 CURRENT/VIEWED；因此查看子会话不影响自动跟随。
+- 子会话的 `sessionKey` 为裸 id，`/calls` `/replay` 与主会话走同一套显式解析。
+
+## 4. 重放控制
+
+- **切换查看窗口不再自动 stop**：删除了 `switchSession` 里的 `replayCall('action=stop', old)`；共享重放继续在宿主跑，切回该会话仍能看到重放进度。
+- **身份未知不发无目标请求**：`replayCall` 在 `reqSession()` 为空时直接提示「未确定当前会话，暂不能操作重放」，不发送 `/replay`。
+- **冲突提示持久**：新增 `RP_NOTICE`（8 秒有效、6 秒后自动清），`syncReplayUI()` 每次渲染都优先显示它；只有下一次重放操作成功才清除，普通 render / SSE 推送不会立刻抹掉。
+- 宿主单实例 busy 语义保持不变（别的会话 start/stop 返回 `busy`，不打断当前重放）。
+
+## 新增回归
+
+**宿主**（`test/window-isolation.test.cjs` 新增 1 项，共 4 项）：
+子会话目录（裸 uuid）显式 `/state` `/calls` `/replay` 都能解析，且不影响全局 `/state` 的自动跟随。
+
+**浏览器**（`test/frontend-window.test.cjs` 新增 6 项，共 11 项）：
+
+1. 切换查看窗口不发送 `/replay stop`，切回原会话仍显示重放。
+2. busy 冲突提示出现后，`pushAll()` 触发渲染仍保留。
+3. 身份未知（NO DATA）时点击重播：0 个 `/replay` 请求 + 明确提示。
+4. 工具详情请求延迟时切换会话：旧详情关闭并清空，迟到 `/calls` 不回写。
+5. 自动跟随 + 轮询：旧 `/state` 延迟 1200ms、默认会话切到 B，迟到 A 不覆盖 B。
+6. 子智能体会话窗口与自动窗口并存：默认会话变化不影响子会话窗口，页面从不调用 `/select`。
+
+**mock 服务**（`test/frontend-server.cjs`）新增：请求开始时快照（延迟响应模拟旧数据）、`delayNextRequest()`、`setCallDelay()`、`setReplayReply()`。
+
+## 返工自测
+
+| 项 | 结果 |
+| --- | --- |
+| `node --test test/window-isolation.test.cjs test/session-isolation.test.cjs` | 18 pass / 0 fail |
+| `node --test test/frontend-window.test.cjs` | **11 pass / 0 fail** |
+| `npm.cmd test` | **54 pass / 0 fail**（31 host + 4 shot + 19 frontend，约 23.5s） |
+| `npm.cmd run test:host` | **31 pass / 0 fail**（约 4.9s，无真实网络） |
+| `npm.cmd run test:http` | **3 pass / 0 fail** |
+| `node build.cjs` | 168664 字符、内联 5 个语言包 |
+| `node check-docs.cjs` | 全部通过 |
+
+## 返工状态
+
+**待评审（返工后）**。需重启 DSH 后宿主改动才生效；本地提交见交付回复（未推送、未发布）。
+
+## 本轮新增风险
+
+- 重放冲突提示固定保留约 6–8 秒；期间若用户继续操作，新的提示会替换旧的。
+- 切换查看窗口不再停止重放，重放会继续在宿主运行；这是「共享重放」的预期行为，但意味着切走后仍占用单实例重放名额，直到有人显式 stop。
+- 子会话不在 `/sessions` 下拉列表里，只能通过子智能体节点或带 `?session=<child-id>` 的 URL 打开。
+- 轮询顺序保护依赖页面进程内的单调序号；多标签页各自独立，不共享序号（也不需要）。

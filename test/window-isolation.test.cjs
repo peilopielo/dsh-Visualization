@@ -159,3 +159,38 @@ test('重放单实例：A 重放时 B 的 start/stop 返回 busy，/select 不�
   const stateA3 = await callHandle('/state?session=' + A)
   assert.strictEqual(stateA3.body.replay.on, false)
 })
+
+test('显式会话支持子智能体目录，查看它不影响全局跟随', async function () {
+  const CHILD = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'   /* 子会话目录名不带 session- 前缀 */
+  writeSession(CHILD, 'read', 7)
+  /* 补一条 parentSession，明确这是 A 的子会话 */
+  const dir = path.join(WS, CHILD)
+  const logFile = path.join(dir, 'session.v4.jsonl.zstd')
+  const t = Date.now() - 30000
+  const frame = zlib.zstdCompressSync(Buffer.from([
+    JSON.stringify({ type: 'session', time: t, data: { id: CHILD, parentSession: A, delegationDepth: 1, agentPreset: 'standard' } }),
+    JSON.stringify({ type: 'turn/start', time: t + 1, data: { turn: 7 } }),
+    JSON.stringify({ type: 'tool/call', time: t + 2, data: { name: 'read', callId: 'child-call', arguments: '{"y":2}', turn: 7, step: 1 } }),
+    JSON.stringify({ type: 'tool/result', time: t + 3, data: { name: 'read', message: { source: { callId: 'child-call' }, isError: false }, turn: 7, step: 1 } }),
+    JSON.stringify({ type: 'turn/end', time: t + 4, data: { turn: 7, reason: 'done' } }),
+  ].join('\n') + '\n', 'utf8'))
+  fs.writeFileSync(logFile, frame)
+
+  await callHandle('/select?session=' + A)
+  const rc = await callHandle('/state?session=' + CHILD)
+  assert.strictEqual(rc.body.ok, true, JSON.stringify(rc.body))
+  assert.strictEqual(rc.body.session.id, CHILD)
+  assert.strictEqual(rc.body.sessionKey, CHILD, '子会话也应有宿主解析出的 sessionKey')
+  assert.strictEqual(rc.body.turn, 7)
+
+  const cc = await callHandle('/calls?tool=read&session=' + CHILD)
+  assert.strictEqual(cc.body.calls.length, 1, '子会话的工具调用也应能按会话取到')
+
+  const stillMain = await callHandle('/state')
+  assert.strictEqual(stillMain.body.session.id, A, '查看子会话不应改变全局自动跟随')
+
+  const rp = await callHandle('/replay?action=start&mode=seq&step=20&session=' + CHILD)
+  assert.strictEqual(rp.body.ok, true, JSON.stringify(rp.body))
+  const stop = await callHandle('/replay?action=stop&session=' + CHILD)
+  assert.strictEqual(stop.body.ok, true)
+})
