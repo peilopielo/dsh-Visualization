@@ -1,0 +1,873 @@
+{
+  "events": [
+    {
+      "type": "session",
+      "time": 1700000000000,
+      "data": {
+        "id": "session-golden-0000-0000-0000-000000000001",
+        "cwd": "D:\\golden",
+        "agentPreset": "standard",
+        "delegationDepth": 0
+      }
+    },
+    {
+      "type": "session/title",
+      "time": 1700000000001,
+      "data": {
+        "title": "黄金样例"
+      }
+    },
+    {
+      "type": "user/message",
+      "time": 1700000000002,
+      "data": {
+        "content": [
+          {
+            "type": "text",
+            "text": "把设置面板重排一下"
+          }
+        ],
+        "source": {
+          "kind": "user"
+        }
+      }
+    },
+    {
+      "type": "turn/start",
+      "time": 1700000000010,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "step/start",
+      "time": 1700000000020,
+      "data": {
+        "turn": 1,
+        "step": 1
+      }
+    },
+    {
+      "type": "tool/call",
+      "time": 1700000000030,
+      "data": {
+        "name": "read",
+        "callId": "call-r1",
+        "arguments": "{\"file_path\":\"instrument.html\"}",
+        "turn": 1,
+        "step": 1
+      }
+    },
+    {
+      "type": "tool/result",
+      "time": 1700000000040,
+      "data": {
+        "name": "read",
+        "message": {
+          "source": {
+            "callId": "call-r1"
+          },
+          "isError": false
+        },
+        "turn": 1,
+        "step": 1
+      }
+    },
+    {
+      "type": "assistant/message",
+      "time": 1700000000050,
+      "data": {
+        "turn": 1,
+        "step": 1,
+        "usage": {
+          "inputTokens": 1000,
+          "outputTokens": 100,
+          "cacheReadTokens": 50,
+          "totalTokens": 1200
+        },
+        "message": {
+          "content": [
+            {
+              "type": "text",
+              "text": "先看看结构"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "model/selection",
+      "time": 1700000000055,
+      "data": {
+        "provider": "p",
+        "model": "m",
+        "reasoningEffort": "high",
+        "turn": 1
+      }
+    },
+    {
+      "type": "request/context",
+      "time": 1700000000056,
+      "data": {
+        "contextWindow": 100000,
+        "model": "m",
+        "provider": "p"
+      }
+    },
+    {
+      "type": "tool/call",
+      "time": 1700000000060,
+      "data": {
+        "name": "skill",
+        "callId": "call-s1",
+        "arguments": "{\"name\":\"archify\"}",
+        "turn": 1,
+        "step": 1
+      }
+    },
+    {
+      "type": "tool/result",
+      "time": 1700000000061,
+      "data": {
+        "name": "skill",
+        "message": {
+          "source": {
+            "callId": "call-s1"
+          },
+          "isError": false
+        },
+        "turn": 1,
+        "step": 1
+      }
+    },
+    {
+      "type": "job/registered",
+      "time": 1700000000062,
+      "data": {
+        "jobId": "job-1",
+        "kind": "job",
+        "label": "后台命令 · node build.cjs",
+        "startedAt": 1700000000062
+      }
+    },
+    {
+      "type": "job/settled",
+      "time": 1700000000070,
+      "data": {
+        "jobId": "job-1",
+        "status": "DONE",
+        "kind": "job",
+        "finishedAt": 1700000000070
+      }
+    },
+    {
+      "type": "approval/asked",
+      "time": 1700000000071,
+      "data": {
+        "id": "ap-1",
+        "toolName": "pwsh",
+        "reason": "构建"
+      }
+    },
+    {
+      "type": "approval/decided",
+      "time": 1700000000072,
+      "data": {
+        "id": "ap-1",
+        "outcome": "allow"
+      }
+    },
+    {
+      "type": "workspace/changes",
+      "time": 1700000000073,
+      "data": {
+        "turn": 1,
+        "files": [
+          "instrument.html"
+        ]
+      }
+    },
+    {
+      "type": "deliverables/presented",
+      "time": 1700000000074,
+      "data": {
+        "turn": 1,
+        "files": [
+          {
+            "path": "a.png"
+          },
+          {
+            "path": "b.png"
+          }
+        ]
+      }
+    },
+    {
+      "type": "llm/retry",
+      "time": 1700000000075,
+      "data": {}
+    },
+    {
+      "type": "assistant/attempt",
+      "time": 1700000000076,
+      "data": {
+        "turn": 1,
+        "step": 1,
+        "stream": [
+          {
+            "type": "chunk",
+            "chunk": {
+              "type": "finish",
+              "reason": {
+                "kind": "error",
+                "failure": {
+                  "message": "400 upstream timeout",
+                  "code": "INVALID_REQUEST"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "compaction/start",
+      "time": 1700000000077,
+      "data": {
+        "compactionId": "cp-1",
+        "turn": 1
+      }
+    },
+    {
+      "type": "compaction/prune",
+      "time": 1700000000078,
+      "data": {
+        "shadowedTokenCount": 2917
+      }
+    },
+    {
+      "type": "compaction/summary",
+      "time": 1700000000079,
+      "data": {
+        "compactionId": "cp-1",
+        "summary": [
+          {
+            "type": "text",
+            "text": "摘要：设置面板结构已记录"
+          }
+        ]
+      }
+    },
+    {
+      "type": "compaction/end",
+      "time": 1700000000080,
+      "data": {
+        "compactionId": "cp-1",
+        "turn": 1
+      }
+    },
+    {
+      "type": "sandbox/mode",
+      "time": 1700000000081,
+      "data": {
+        "mode": "workspace-write"
+      }
+    },
+    {
+      "type": "permission/preset",
+      "time": 1700000000082,
+      "data": {
+        "preset": "workspace-write"
+      }
+    },
+    {
+      "type": "plan/mode",
+      "time": 1700000000083,
+      "data": {
+        "enabled": false
+      }
+    },
+    {
+      "type": "todo/write",
+      "time": 1700000000084,
+      "data": {
+        "todos": [
+          {},
+          {},
+          {}
+        ]
+      }
+    },
+    {
+      "type": "team/mode",
+      "time": 1700000000085,
+      "data": {
+        "enabled": true
+      }
+    },
+    {
+      "type": "team/member",
+      "time": 1700000000086,
+      "data": {
+        "teamId": "t1",
+        "member": {
+          "id": "m1",
+          "name": "前端",
+          "phase": "active"
+        }
+      }
+    },
+    {
+      "type": "team/task",
+      "time": 1700000000087,
+      "data": {
+        "teamId": "t1",
+        "task": {
+          "id": "task-1",
+          "revision": 1,
+          "subject": "改面板",
+          "status": "in_progress",
+          "blockedBy": [],
+          "ownerId": "m1"
+        }
+      }
+    },
+    {
+      "type": "turn/end",
+      "time": 1700000000090,
+      "data": {
+        "turn": 1,
+        "reason": "done"
+      }
+    },
+    {
+      "type": "turn/start",
+      "time": 1700000000100,
+      "data": {
+        "turn": 2
+      }
+    },
+    {
+      "type": "step/start",
+      "time": 1700000000110,
+      "data": {
+        "turn": 2,
+        "step": 1
+      }
+    },
+    {
+      "type": "tool/call",
+      "time": 1700000000120,
+      "data": {
+        "name": "grep",
+        "callId": "call-g1",
+        "arguments": "{\"pattern\":\"cfgPanel\"}",
+        "turn": 2,
+        "step": 1
+      }
+    },
+    {
+      "type": "tool/result",
+      "time": 1700000000130,
+      "data": {
+        "name": "grep",
+        "message": {
+          "source": {
+            "callId": "call-g1"
+          },
+          "isError": true
+        },
+        "turn": 2,
+        "step": 1
+      }
+    },
+    {
+      "type": "assistant/message",
+      "time": 1700000000140,
+      "data": {
+        "turn": 2,
+        "step": 1,
+        "usage": {
+          "inputTokens": 500,
+          "outputTokens": 60,
+          "cacheReadTokens": 10,
+          "totalTokens": 600
+        },
+        "message": {
+          "content": [
+            {
+              "type": "text",
+              "text": "继续"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "turn/end",
+      "time": 1700000000150,
+      "data": {
+        "turn": 2,
+        "reason": "done"
+      }
+    }
+  ],
+  "expected": {
+    "session": {
+      "id": "session-golden-0000-0000-0000-000000000001",
+      "cwd": "D:\\golden",
+      "preset": "standard",
+      "depth": 0,
+      "title": "黄金样例",
+      "createdAt": 0
+    },
+    "turn": 2,
+    "step": 1,
+    "turnOpen": false,
+    "turns": [],
+    "model": "m",
+    "provider": "p",
+    "effort": "high",
+    "modelHist": [
+      {
+        "turn": 1,
+        "t": 1700000000055,
+        "provider": "p",
+        "model": "m",
+        "effort": "high"
+      }
+    ],
+    "ctxWin": 100000,
+    "ctxUsed": 600,
+    "tok": {
+      "in": 1500,
+      "out": 160,
+      "cache": 60
+    },
+    "tools": [
+      {
+        "name": "read",
+        "t": 1700000000030,
+        "ms": 10,
+        "ok": true,
+        "turn": 1,
+        "step": 1
+      },
+      {
+        "name": "skill",
+        "t": 1700000000060,
+        "ms": 1,
+        "ok": true,
+        "turn": 1,
+        "step": 1
+      },
+      {
+        "name": "grep",
+        "t": 1700000000120,
+        "ms": 10,
+        "ok": false,
+        "turn": 2,
+        "step": 1
+      }
+    ],
+    "toolCount": 3,
+    "jobs": [
+      {
+        "id": "job-1",
+        "kind": "job",
+        "label": "后台命令 · node build.cjs",
+        "state": "DONE",
+        "t": 1700000000062,
+        "end": 1700000000070,
+        "turn": 1
+      }
+    ],
+    "steps": [
+      {
+        "turn": 1,
+        "step": 1,
+        "t": 1700000000020,
+        "end": 1700000000090
+      },
+      {
+        "turn": 2,
+        "step": 1,
+        "t": 1700000000110,
+        "end": 1700000000150
+      }
+    ],
+    "skills": [
+      {
+        "name": "archify",
+        "uses": 1,
+        "last": 1700000000060
+      }
+    ],
+    "ticks": [
+      1700000000030,
+      1700000000060,
+      1700000000120
+    ],
+    "approvalsList": [
+      {
+        "t": 1700000000071,
+        "id": "ap-1",
+        "tool": "pwsh",
+        "outcome": "allow"
+      }
+    ],
+    "changes": [
+      {
+        "t": 1700000000073,
+        "turn": 1
+      }
+    ],
+    "delivs": [
+      {
+        "t": 1700000000074,
+        "turn": 1,
+        "n": 2
+      }
+    ],
+    "subagents": 0,
+    "approvals": 1,
+    "todos": 3,
+    "files": 2,
+    "compactions": [
+      {
+        "id": "cp-1",
+        "turn": 1,
+        "t": 1700000000077,
+        "pruned": 2917,
+        "summary": "摘要：设置面板结构已记录",
+        "done": true,
+        "endT": 1700000000080
+      }
+    ],
+    "prunedTokens": 2917,
+    "llmErrors": 1,
+    "lastError": "400 upstream timeout",
+    "retries": 1,
+    "sandbox": "workspace-write",
+    "permission": "workspace-write",
+    "planMode": false,
+    "team": {
+      "enabled": true,
+      "teamId": "t1",
+      "members": [
+        {
+          "id": "m1",
+          "name": "前端",
+          "phase": "active",
+          "provider": "",
+          "own": 0
+        }
+      ],
+      "tasks": [
+        {
+          "id": "task-1",
+          "rev": 1,
+          "subject": "改面板",
+          "status": "in_progress",
+          "ownerId": "m1",
+          "blocked": 0
+        }
+      ],
+      "msgs": 0
+    },
+    "log": [
+      {
+        "atMs": 1700000000002,
+        "turn": 0,
+        "layer": "user",
+        "name": "user",
+        "detail": "把设置面板重排一下",
+        "ms": null,
+        "ok": true
+      },
+      {
+        "atMs": 1700000000010,
+        "turn": 1,
+        "layer": "session",
+        "name": "TURN 1",
+        "detail": "会话开始",
+        "ms": null,
+        "ok": true
+      },
+      {
+        "atMs": 1700000000030,
+        "turn": 1,
+        "layer": "tool",
+        "name": "read",
+        "detail": "file_path=instrument.html",
+        "ms": 10,
+        "ok": true
+      },
+      {
+        "atMs": 1700000000050,
+        "turn": 1,
+        "layer": "session",
+        "name": "assistant",
+        "detail": "先看看结构",
+        "ms": null,
+        "ok": true
+      },
+      {
+        "atMs": 1700000000060,
+        "turn": 1,
+        "layer": "tool",
+        "name": "skill",
+        "detail": "name=archify",
+        "ms": 1,
+        "ok": true
+      },
+      {
+        "atMs": 1700000000062,
+        "turn": 1,
+        "layer": "task",
+        "name": "job",
+        "detail": "后台命令 · node build.cjs",
+        "ms": null,
+        "ok": true
+      },
+      {
+        "atMs": 1700000000070,
+        "turn": 1,
+        "layer": "task",
+        "name": "job",
+        "detail": "settled · DONE",
+        "ms": null,
+        "ok": true
+      },
+      {
+        "atMs": 1700000000071,
+        "turn": 1,
+        "layer": "state",
+        "name": "approval",
+        "detail": "pwsh · 构建",
+        "ms": null,
+        "ok": true
+      },
+      {
+        "atMs": 1700000000074,
+        "turn": 1,
+        "layer": "state",
+        "name": "present",
+        "detail": "2 个文件",
+        "ms": null,
+        "ok": true
+      },
+      {
+        "atMs": 1700000000075,
+        "turn": 1,
+        "layer": "state",
+        "name": "retry",
+        "detail": "模型重试 1",
+        "ms": null,
+        "ok": true
+      },
+      {
+        "atMs": 1700000000076,
+        "turn": 1,
+        "layer": "state",
+        "name": "llm-err",
+        "detail": "400 upstream timeout",
+        "ms": null,
+        "ok": false
+      },
+      {
+        "atMs": 1700000000077,
+        "turn": 1,
+        "layer": "state",
+        "name": "compact",
+        "detail": "上下文压缩开始 · T1",
+        "ms": null,
+        "ok": true
+      },
+      {
+        "atMs": 1700000000078,
+        "turn": 1,
+        "layer": "state",
+        "name": "prune",
+        "detail": "裁掉 2.9k tokens",
+        "ms": null,
+        "ok": true
+      },
+      {
+        "atMs": 1700000000079,
+        "turn": 1,
+        "layer": "state",
+        "name": "compact",
+        "detail": "压缩摘要 · 摘要：设置面板结构已记录",
+        "ms": null,
+        "ok": true
+      },
+      {
+        "atMs": 1700000000081,
+        "turn": 1,
+        "layer": "state",
+        "name": "sandbox",
+        "detail": "workspace-write",
+        "ms": null,
+        "ok": true
+      },
+      {
+        "atMs": 1700000000082,
+        "turn": 1,
+        "layer": "state",
+        "name": "permission",
+        "detail": "workspace-write",
+        "ms": null,
+        "ok": true
+      },
+      {
+        "atMs": 1700000000083,
+        "turn": 1,
+        "layer": "state",
+        "name": "plan",
+        "detail": "关闭",
+        "ms": null,
+        "ok": true
+      },
+      {
+        "atMs": 1700000000084,
+        "turn": 1,
+        "layer": "state",
+        "name": "todo",
+        "detail": "3 项待办",
+        "ms": null,
+        "ok": true
+      },
+      {
+        "atMs": 1700000000086,
+        "turn": 1,
+        "layer": "state",
+        "name": "team",
+        "detail": "前端 · active",
+        "ms": null,
+        "ok": true
+      },
+      {
+        "atMs": 1700000000087,
+        "turn": 1,
+        "layer": "state",
+        "name": "team task",
+        "detail": "改面板",
+        "ms": null,
+        "ok": true
+      },
+      {
+        "atMs": 1700000000090,
+        "turn": 1,
+        "layer": "session",
+        "name": "TURN 1",
+        "detail": "结束 · done",
+        "ms": null,
+        "ok": true
+      },
+      {
+        "atMs": 1700000000100,
+        "turn": 2,
+        "layer": "session",
+        "name": "TURN 2",
+        "detail": "会话开始",
+        "ms": null,
+        "ok": true
+      },
+      {
+        "atMs": 1700000000120,
+        "turn": 2,
+        "layer": "tool",
+        "name": "grep",
+        "detail": "pattern=cfgPanel",
+        "ms": 10,
+        "ok": false
+      },
+      {
+        "atMs": 1700000000140,
+        "turn": 2,
+        "layer": "session",
+        "name": "assistant",
+        "detail": "继续",
+        "ms": null,
+        "ok": true
+      },
+      {
+        "atMs": 1700000000150,
+        "turn": 2,
+        "layer": "session",
+        "name": "TURN 2",
+        "detail": "结束 · done",
+        "ms": null,
+        "ok": true
+      }
+    ],
+    "lastEvent": 1700000000150,
+    "lastAssistant": 1700000000140,
+    "prevAssistant": 1700000000050,
+    "lastOut": 60,
+    "text": "继续",
+    "errs": 1,
+    "turnsList": [
+      {
+        "no": 1,
+        "start": 1700000000010,
+        "end": 1700000000090,
+        "prompt": "把设置面板重排一下",
+        "steps": 1,
+        "tools": 2,
+        "files": 2,
+        "reason": "done"
+      },
+      {
+        "no": 2,
+        "start": 1700000000100,
+        "end": 1700000000150,
+        "prompt": "",
+        "steps": 1,
+        "tools": 1,
+        "files": 0,
+        "reason": "done"
+      }
+    ],
+    "toolStats": [
+      {
+        "name": "read",
+        "count": 1,
+        "ms": 10,
+        "fail": 0,
+        "last": 1700000000030
+      },
+      {
+        "name": "skill",
+        "count": 1,
+        "ms": 1,
+        "fail": 0,
+        "last": 1700000000060
+      },
+      {
+        "name": "grep",
+        "count": 1,
+        "ms": 10,
+        "fail": 1,
+        "last": 1700000000120
+      }
+    ],
+    "ok": true,
+    "bridge": {
+      "port": 0,
+      "file": "session-golden-0000-0000-0000-000000000001",
+      "bytes": 1425,
+      "events": 38
+    },
+    "running": false,
+    "state": "IDLE",
+    "tps": 150,
+    "ctxPct": 0.006,
+    "conc": {
+      "max": 0,
+      "segs": []
+    },
+    "pendingIds": []
+  }
+}
