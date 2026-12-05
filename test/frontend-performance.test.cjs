@@ -6,6 +6,46 @@ const assert = require('node:assert')
 const { launch } = require('../standalone/shot.cjs')
 const fixtures = require('./frontend-fixtures.cjs')
 const { startServer } = require('./frontend-server.cjs')
+const { fold } = require('../lib/event-fold.cjs')
+
+/* 真实规模模拟：100 轮 × 10 步 × 3 工具，约 8.3k 事件 */
+function largeHistoryState() {
+  const id = 'session-perf-large-0000-0000-0000-000000000001'
+  let t = Date.now() - 3600000
+  const events = []
+  const push = function (type, data) {
+    t += 5
+    events.push({ type: type, time: t, data: data })
+  }
+  push('session', { id: id, cwd: 'D:\\project\\dsh-Visualization', agentPreset: 'standard', delegationDepth: 0 })
+  push('request/context', { contextWindow: 1000000, model: 'deepseek-v4.1-flash', provider: 'opencode-go' })
+  for (let turn = 1; turn <= 100; turn++) {
+    push('turn/start', { turn: turn })
+    push('user/message', { content: [{ type: 'text', text: '第 ' + turn + ' 轮：继续处理长会话。' }], source: { kind: 'user' } })
+    for (let step = 1; step <= 10; step++) {
+      push('step/start', { turn: turn, step: step })
+      for (let k = 1; k <= 3; k++) {
+        const callId = 'perf-' + turn + '-' + step + '-' + k
+        push('tool/call', { name: k === 1 ? 'read' : (k === 2 ? 'grep' : 'edit'), callId: callId, arguments: '{"n":' + k + '}', turn: turn, step: step })
+        push('tool/result', { name: k === 1 ? 'read' : (k === 2 ? 'grep' : 'edit'), message: { source: { callId: callId }, isError: false }, turn: turn, step: step })
+      }
+      push('assistant/message', {
+        turn: turn, step: step,
+        usage: { inputTokens: 12000 + turn, outputTokens: 700, cacheReadTokens: 30000, totalTokens: 42700 },
+        message: { content: [{ type: 'text', text: '第 ' + turn + ' 轮第 ' + step + ' 步完成。' }] },
+      })
+    }
+    push('turn/end', { turn: turn, reason: 'done' })
+  }
+  const s = fold(events)
+  s.ok = true
+  s.sessionKey = id
+  s.autoFollow = true
+  s.replay = { on: false }
+  s.session = Object.assign({ id: id, cwd: 'D:\\project\\dsh-Visualization', preset: 'standard' }, s.session || {})
+  s.bridge = { port: 0, polledAt: Date.now(), file: '--perf--', bytes: 12345678, events: events.length }
+  return { state: s, eventCount: events.length }
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -14,7 +54,7 @@ async function open(state) {
   const page = await launch({ width: 1400, height: 900 })
   await page.setViewport(1400, 900)
   await page.navigate(server.url + '/?debug=1')
-  await page.waitFor('window.__M && window.__M.ok === true', { timeout: 10000, label: '性能首帧' })
+  await page.waitFor('window.__M && window.__M.ok === true', { timeout: 20000, label: '性能首帧' })
   await page.raf(2)
   return { server, page }
 }
@@ -112,6 +152,59 @@ test('设置/状态类即时重绘不受节拍限制', { timeout: 120000 }, asyn
       return { before: before, after: window.__PERF.draws };
     })()`)
     assert.strictEqual(resized.after, resized.before + 1, '窗口缩放应立即重绘')
+  } finally {
+    try { await x.page.close() } catch (e) { }
+    try { await x.server.close() } catch (e) { }
+  }
+})
+
+test('60/75/90/120/144/165/240Hz 下长期平均帧率贴近 60/30 FPS', { timeout: 120000 }, async function () {
+  const x = await open(fixtures.finishedState())
+  try {
+    const out = await x.page.evaluate(`(function () {
+      var rates = [60, 75, 90, 120, 144, 165, 240];
+      var res = {};
+      rates.forEach(function (hz) {
+        [60, 30].forEach(function (target) {
+          var interval = 1000 / target;
+          var next = 0, draws = 0;
+          var frames = hz * 10;                 /* 模拟 10 秒 */
+          for (var i = 0; i < frames; i++) {
+            var ts = i * 1000 / hz;
+            var p = window.__PLAN(ts, next, interval);
+            next = p.next;
+            if (p.draw) draws++;
+          }
+          res[hz + '/' + target] = draws / 10;
+        });
+      });
+      return res;
+    })()`)
+    for (const hz of [60, 75, 90, 120, 144, 165, 240]) {
+      const a = out[hz + '/60']
+      const b = out[hz + '/30']
+      assert.ok(Math.abs(a - 60) < 0.11, hz + 'Hz 活跃平均帧率应约 60，实际 ' + a)
+      assert.ok(Math.abs(b - 30) < 0.11, hz + 'Hz 空闲平均帧率应约 30，实际 ' + b)
+    }
+  } finally {
+    try { await x.page.close() } catch (e) { }
+    try { await x.server.close() } catch (e) { }
+  }
+})
+
+test('大型历史会话（约 8.3k 事件）仍保持 30 FPS 空闲节拍', { timeout: 120000 }, async function () {
+  const large = largeHistoryState()
+  assert.ok(large.eventCount > 8000, '模拟长会话事件数不足：' + large.eventCount)
+  const x = await open(large.state)
+  try {
+    const loaded = await x.page.evaluate('({ events: __M.bridge.events, turn: __M.turn, err: window.__DRAWERR || "" })')
+    assert.ok(loaded.events >= 8000, '页面应收到完整长会话事件数，实际 ' + loaded.events)
+    assert.strictEqual(loaded.err, '', '长会话不应有绘制异常')
+    await sleep(400)
+    const s = await sample(x.page, 1000)
+    assert.strictEqual(s.mode, 'idle')
+    assert.ok(s.fps > 15 && s.fps < 45, '长会话空闲绘制率应约 30 FPS，实际 ' + s.fps.toFixed(1))
+    assert.strictEqual(await x.page.evaluate('window.__DRAWERR || ""'), '', '长会话持续绘制不应报错')
   } finally {
     try { await x.page.close() } catch (e) { }
     try { await x.server.close() } catch (e) { }

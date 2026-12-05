@@ -1260,9 +1260,22 @@ body.compact .dash{grid-template-columns:1fr}
   });
   /* ---------------- 渲染节拍 + 可见性 ----------------
      单条 RAF 循环：活动 ~60 FPS、空闲 ~30 FPS；页面隐藏时停掉循环，恢复时立即重绘并重新启动。 */
-  var PERF = { draws: 0, frames: 0, last: 0, mode: 'idle', target: 1000 / 30, hidden: false, raf: 0 };
-  var lastDrawAt = 0, rafId = 0;
+  var PERF = { draws: 0, frames: 0, last: 0, mode: 'idle', target: 1000 / 30, hidden: false, raf: 0, next: 0 };
+  var lastDrawAt = 0, nextDrawAt = 0, lastInterval = 0, rafId = 0;
   window.__PERF = PERF;             /* 性能调试：绘制次数/模式/目标间隔 */
+
+  /* 下一绘制时刻用“目标时刻 + 累积余量”推进，而不是每帧比较间隔：
+     非整数倍刷新率（75/90/144Hz）下不会每 2~3 帧才画一次。 */
+  function planNext(ts, nextAt, interval) {
+    if (!nextAt) return { draw: true, next: ts + interval };
+    if (ts >= nextAt - 0.5) {
+      var next = nextAt + interval;
+      if (next < ts) next = ts + interval;   /* 卡顿/恢复后最多补一帧，不爆发式追赶 */
+      return { draw: true, next: next };
+    }
+    return { draw: false, next: nextAt };
+  }
+  window.__PLAN = planNext;          /* 调试/回归：刷新率模拟 */
 
   function isActiveNow() {
     if (RP.on && RP.playing) return true;
@@ -1274,12 +1287,17 @@ body.compact .dash{grid-template-columns:1fr}
   }
 
   /* 显式调用（设置/状态更新/缩放/切会话）绕过节拍，立即重绘 */
-  function draw(t, stampMs) {
+  function draw(t, stampMs, fromFrame) {
     if (typeof renderer === 'undefined' || !renderer) return;
     if (document.hidden) { PERF.hidden = true; return; }
     var at = stampMs == null ? performance.now() : stampMs;
     renderer.draw(t == null ? at / 1000 : t);
     lastDrawAt = at;
+    if (!fromFrame) {
+      lastInterval = isActiveNow() ? (1000 / 60) : (1000 / 30);
+      nextDrawAt = at + lastInterval;
+      PERF.next = nextDrawAt;
+    }
     PERF.last = at;
     PERF.draws++;
   }
@@ -1292,8 +1310,16 @@ body.compact .dash{grid-template-columns:1fr}
     var interval = active ? (1000 / 60) : (1000 / 30);
     PERF.mode = active ? 'active' : 'idle';
     PERF.target = interval;
-    if (ts - lastDrawAt >= interval - 0.5) {
-      try { draw(ts / 1000, ts) } catch (e) { if (DEBUG) window.__DRAWERR = String((e && e.stack) || e) }
+    if (interval !== lastInterval) {
+      lastInterval = interval;
+      nextDrawAt = (lastDrawAt || ts) + interval;
+      PERF.next = nextDrawAt;
+    }
+    var plan = planNext(ts, nextDrawAt, interval);
+    nextDrawAt = plan.next;
+    PERF.next = nextDrawAt;
+    if (plan.draw) {
+      try { draw(ts / 1000, ts, true) } catch (e) { if (DEBUG) window.__DRAWERR = String((e && e.stack) || e) }
     }
     rafId = requestAnimationFrame(frame);
     PERF.raf = rafId;
