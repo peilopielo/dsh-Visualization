@@ -23,6 +23,7 @@
     var HIT = { ox: 0, oy: 0, items: [], dots: [], ok: false }
     /* 连线/动画跨帧状态 */
     var CHAIN_PREV = []
+    var SUBACT = {}
     var R2GEO = null
     var RSPAN = {}
     var JOBARC = {}
@@ -680,7 +681,6 @@
       var colBottom = bx.bottom - 126;
 
       /* 活动层：优先用宿主上报的 state；没有就按"哪个数字在涨"推断 */
-      var SUBACT = env.subAct || {};
       var nowMs = Date.now();
       function activeLayer(s) {
         if (!s.running) { SUBACT[s.id] = null; return -1; }
@@ -1108,6 +1108,16 @@
     function clearChain() { CHAIN_PREV = [] }
     function reset() { clearHit(); clearChain(); R2GEO = null; RSPAN = {}; JOBARC = {}; SKILL_ANG = null }
 
+    /* 测试/诊断：本实例的子智能体活动层状态（不暴露可变引用） */
+    function activity() {
+      var out = {}
+      Object.keys(SUBACT).forEach(function (id) {
+        var s = SUBACT[id]
+        if (s) out[id] = { tools: s.tools, step: s.step, layer: s.layer, at: s.at }
+      })
+      return out
+    }
+
     return {
       draw: draw,
       resize: resize,
@@ -1115,6 +1125,7 @@
       clearHit: clearHit,
       clearChain: clearChain,
       reset: reset,
+      activity: activity,
       geometry: function () { return G },
       hit: HIT,
     }

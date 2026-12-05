@@ -650,6 +650,7 @@ body.compact .dash{grid-template-columns:1fr}
     var HIT = { ox: 0, oy: 0, items: [], dots: [], ok: false }
     /* 连线/动画跨帧状态 */
     var CHAIN_PREV = []
+    var SUBACT = {}
     var R2GEO = null
     var RSPAN = {}
     var JOBARC = {}
@@ -1307,7 +1308,6 @@ body.compact .dash{grid-template-columns:1fr}
       var colBottom = bx.bottom - 126;
 
       /* 活动层：优先用宿主上报的 state；没有就按"哪个数字在涨"推断 */
-      var SUBACT = env.subAct || {};
       var nowMs = Date.now();
       function activeLayer(s) {
         if (!s.running) { SUBACT[s.id] = null; return -1; }
@@ -1735,6 +1735,16 @@ body.compact .dash{grid-template-columns:1fr}
     function clearChain() { CHAIN_PREV = [] }
     function reset() { clearHit(); clearChain(); R2GEO = null; RSPAN = {}; JOBARC = {}; SKILL_ANG = null }
 
+    /* 测试/诊断：本实例的子智能体活动层状态（不暴露可变引用） */
+    function activity() {
+      var out = {}
+      Object.keys(SUBACT).forEach(function (id) {
+        var s = SUBACT[id]
+        if (s) out[id] = { tools: s.tools, step: s.step, layer: s.layer, at: s.at }
+      })
+      return out
+    }
+
     return {
       draw: draw,
       resize: resize,
@@ -1742,6 +1752,7 @@ body.compact .dash{grid-template-columns:1fr}
       clearHit: clearHit,
       clearChain: clearChain,
       reset: reset,
+      activity: activity,
       geometry: function () { return G },
       hit: HIT,
     }
@@ -3204,7 +3215,7 @@ window.__I18N.hi = {
     }
     $('lkSrc').textContent = M.ok
       ? '数据源：' + (M.session.id || '?').replace('session-', 'session-').slice(0, 20) + '… · ' + fmt(M.bridge.bytes) + 'B' +
-        
+
         (M.warn && M.warn.count ? '  · ⚠ 解析告警 ' + M.warn.count : '') +
         (ERR.count ? '  · ⚠ 运行时错误 ' + ERR.count : '') +
         (M.llmErrors ? '  · ⚠ 模型失败 ' + M.llmErrors : '')
@@ -3220,10 +3231,10 @@ window.__I18N.hi = {
       : '<span class="bad">' + esc(M.err || '连不上数据源：检查插件是否启用、或 bridge 是否在跑') + '</span>';
 
     if (DEBUG) { try { window.__applyState = applyState; window.__draw = draw } catch (e) { }
-      
       window.__M = M;            /* 调试用：状态镜像 */
       window.__HIT = renderer.hit; /* 调试用：命中表（每帧重建） */
       window.__R = renderer;     /* 调试用：几何/尺寸（内含 geometry()） */
+      window.__ENV = pageEnv;    /* 调试用：renderer 的输入快照工厂 */
     }
   }
 
@@ -3238,18 +3249,19 @@ window.__I18N.hi = {
   })();
   var net = $('net');
   /* 画布渲染与命中由 modules/canvas-renderer.js 负责；页面只提供当前状态、配置与翻译。 */
+  var pageEnv = function () {
+    return {
+      M: M, CN: CN, COL: COL, RINGVIS: RINGVIS, RING_NAME: RING_NAME, RING_COL: RING_COL,
+      TURNCFG: TURNCFG, SUBC: SUBC, TEAMC: TEAMC, FS: FS,
+      SKILL_CN: SKILL_CN, JOB_CN: JOB_CN, TOOL_CN: TOOL_CN, PRESET_CN: PRESET_CN,
+      tr: tr, cn: cn, rotOf: rotOf, clockNow: clockNow, rgba: rgba, toolColor: toolColor,
+      debug: DEBUG,
+    };
+  };
   var renderer = window.DSHVizRenderer.createCanvasRenderer({
     canvas: net,
     rings: document.querySelector('.rings'),
-    getEnv: function () {
-      return {
-        M: M, CN: CN, COL: COL, RINGVIS: RINGVIS, RING_NAME: RING_NAME, RING_COL: RING_COL,
-        TURNCFG: TURNCFG, SUBC: SUBC, TEAMC: TEAMC, FS: FS,
-        SKILL_CN: SKILL_CN, JOB_CN: JOB_CN, TOOL_CN: TOOL_CN, PRESET_CN: PRESET_CN,
-        tr: tr, cn: cn, rotOf: rotOf, clockNow: clockNow, rgba: rgba, toolColor: toolColor,
-        subAct: window.__SUBACT, debug: DEBUG,
-      };
-    },
+    getEnv: pageEnv,
     onChain: function (chain) { if (DEBUG) window.__CHAIN = chain; },
   });
   /* 页面内部的“立即重绘”入口：t 省略时用当前墙钟，保持设置面板改完即刷新的行为 */

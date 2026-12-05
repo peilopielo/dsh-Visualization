@@ -116,6 +116,78 @@ test('几何与命中结果与重构前基线一致', { timeout: 120000 }, async
   }
 })
 
+test('子智能体活动层跨帧持久化，缺少 state 时按工具/步骤推断', { timeout: 120000 }, async function () {
+  const server = await startServer({ state: richState() })
+  let page = null
+  try {
+    page = await open(server, 1400, 900)
+    const frames = await page.evaluate(`(function () {
+      var id = 'sub-cont-frame';
+      function set(p) {
+        var base = { id: id, running: true, state: '', turn: 1, step: 1, steps: 1, tools: 1, preset: 'standard' };
+        Object.keys(p).forEach(function (k) { base[k] = p[k] });
+        window.__M.subs = [base];
+        window.__draw();
+        var a = window.__R.activity()[id];
+        return a ? { tools: a.tools, step: a.step, layer: a.layer } : null;
+      }
+      return {
+        explicitTool: set({ state: 'TOOL', tools: 1, step: 1 }),
+        noStateToolUp: set({ state: '', tools: 2, step: 1 }),
+        noStateStepUp: set({ state: '', tools: 2, step: 2 }),
+        streaming: set({ state: 'STREAMING', tools: 2, step: 2 }),
+        noStateToolUpAgain: set({ state: '', tools: 3, step: 2 }),
+      };
+    })()`)
+    assert.deepStrictEqual(frames.explicitTool, { tools: 1, step: 1, layer: 1 })
+    assert.deepStrictEqual(frames.noStateToolUp, { tools: 2, step: 1, layer: 1 }, '缺 state 时工具数上涨应推断工具层')
+    assert.deepStrictEqual(frames.noStateStepUp, { tools: 2, step: 2, layer: 2 }, '缺 state 时步骤数上涨应推断步骤层')
+    assert.deepStrictEqual(frames.streaming, { tools: 2, step: 2, layer: 0 }, '明确 STREAMING 应回到轮次层')
+    assert.deepStrictEqual(frames.noStateToolUpAgain, { tools: 3, step: 2, layer: 1 }, '缺 state 时再次工具上涨应推断工具层')
+    const err = await page.evaluate('window.__DRAWERR || ""')
+    assert.strictEqual(err, '', '连续帧不应有绘制异常')
+  } finally {
+    if (page) { try { await page.close() } catch (e) { } }
+    try { await server.close() } catch (e) { }
+  }
+})
+
+test('不同 renderer 实例的 SUBACT 状态互不共享', { timeout: 120000 }, async function () {
+  const server = await startServer({ state: richState() })
+  let page = null
+  try {
+    page = await open(server, 1400, 900)
+    const out = await page.evaluate(`(function () {
+      var env1 = window.__ENV();
+      var env2 = Object.assign({}, env1);
+      env2.M = Object.assign({}, env1.M);
+      env2.M.subs = [{ id: 'iso-sub-only', running: true, state: 'TOOL', turn: 1, step: 1, steps: 1, tools: 4 }];
+      var host = document.createElement('div');
+      host.style.cssText = 'position:fixed;left:0;top:0;width:900px;height:600px';
+      document.body.appendChild(host);
+      var cv = document.createElement('canvas');
+      var r2 = window.DSHVizRenderer.createCanvasRenderer({
+        canvas: cv, rings: host, getEnv: function () { return env2 }
+      });
+      r2.resize();
+      try { r2.draw(1) } catch (e) { return { err: String((e && e.stack) || e) } }
+      var a2 = r2.activity();
+      var a1 = window.__R.activity();
+      var shared = Object.keys(a2).filter(function (id) { return !!a1[id] });
+      host.parentNode.removeChild(host);
+      return { a2: a2, a1: a1, shared: shared, geom: r2.geometry() };
+    })()`)
+    assert.ok(!out.err, '第二个实例绘制异常：' + out.err)
+    assert.ok(out.a2['iso-sub-only'], '第二个实例应记录自己的子智能体：' + JSON.stringify(out))
+    assert.strictEqual(out.a2['iso-sub-only'].layer, 1)
+    assert.strictEqual(out.a1['iso-sub-only'], undefined, '第一个实例不应看到第二个实例的状态')
+    assert.deepStrictEqual(out.shared, [])
+  } finally {
+    if (page) { try { await page.close() } catch (e) { } }
+    try { await server.close() } catch (e) { }
+  }
+})
+
 test('渲染器几何、七环命中与调试接口', { timeout: 120000 }, async function () {
   const server = await startServer({ state: richState() })
   let page = null

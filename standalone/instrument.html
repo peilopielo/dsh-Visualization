@@ -1208,7 +1208,7 @@ body.compact .dash{grid-template-columns:1fr}
     }
     $('lkSrc').textContent = M.ok
       ? '数据源：' + (M.session.id || '?').replace('session-', 'session-').slice(0, 20) + '… · ' + fmt(M.bridge.bytes) + 'B' +
-        
+
         (M.warn && M.warn.count ? '  · ⚠ 解析告警 ' + M.warn.count : '') +
         (ERR.count ? '  · ⚠ 运行时错误 ' + ERR.count : '') +
         (M.llmErrors ? '  · ⚠ 模型失败 ' + M.llmErrors : '')
@@ -1224,10 +1224,10 @@ body.compact .dash{grid-template-columns:1fr}
       : '<span class="bad">' + esc(M.err || '连不上数据源：检查插件是否启用、或 bridge 是否在跑') + '</span>';
 
     if (DEBUG) { try { window.__applyState = applyState; window.__draw = draw } catch (e) { }
-      
       window.__M = M;            /* 调试用：状态镜像 */
       window.__HIT = renderer.hit; /* 调试用：命中表（每帧重建） */
       window.__R = renderer;     /* 调试用：几何/尺寸（内含 geometry()） */
+      window.__ENV = pageEnv;    /* 调试用：renderer 的输入快照工厂 */
     }
   }
 
@@ -1242,18 +1242,19 @@ body.compact .dash{grid-template-columns:1fr}
   })();
   var net = $('net');
   /* 画布渲染与命中由 modules/canvas-renderer.js 负责；页面只提供当前状态、配置与翻译。 */
+  var pageEnv = function () {
+    return {
+      M: M, CN: CN, COL: COL, RINGVIS: RINGVIS, RING_NAME: RING_NAME, RING_COL: RING_COL,
+      TURNCFG: TURNCFG, SUBC: SUBC, TEAMC: TEAMC, FS: FS,
+      SKILL_CN: SKILL_CN, JOB_CN: JOB_CN, TOOL_CN: TOOL_CN, PRESET_CN: PRESET_CN,
+      tr: tr, cn: cn, rotOf: rotOf, clockNow: clockNow, rgba: rgba, toolColor: toolColor,
+      debug: DEBUG,
+    };
+  };
   var renderer = window.DSHVizRenderer.createCanvasRenderer({
     canvas: net,
     rings: document.querySelector('.rings'),
-    getEnv: function () {
-      return {
-        M: M, CN: CN, COL: COL, RINGVIS: RINGVIS, RING_NAME: RING_NAME, RING_COL: RING_COL,
-        TURNCFG: TURNCFG, SUBC: SUBC, TEAMC: TEAMC, FS: FS,
-        SKILL_CN: SKILL_CN, JOB_CN: JOB_CN, TOOL_CN: TOOL_CN, PRESET_CN: PRESET_CN,
-        tr: tr, cn: cn, rotOf: rotOf, clockNow: clockNow, rgba: rgba, toolColor: toolColor,
-        subAct: window.__SUBACT, debug: DEBUG,
-      };
-    },
+    getEnv: pageEnv,
     onChain: function (chain) { if (DEBUG) window.__CHAIN = chain; },
   });
   /* 页面内部的“立即重绘”入口：t 省略时用当前墙钟，保持设置面板改完即刷新的行为 */
