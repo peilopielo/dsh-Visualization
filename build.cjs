@@ -1,5 +1,5 @@
 // 把工作区的 instrument.html 生成为插件里的页面（单一源，避免两份漂移）
-// 语言包 i18n/<lang>.js 会被内联进 web/index.html —— 页面本身仍是单文件
+// 语言包 i18n/<lang>.js 与前端模块 modules/*.js 都会内联进 web/index.html —— 页面本身仍是单文件
 // 用法：node build.cjs
 const fs = require('fs')
 const path = require('path')
@@ -17,15 +17,20 @@ let h = fs.readFileSync(src, 'utf8')
 for (const ep of ['sessions', 'state', 'savehtml']) h = h.split("'/" + ep + "'").join("'" + ep + "'")
 for (const ep of ['replay', 'calls', 'select']) h = h.split("'/" + ep + "?").join("'" + ep + "?")
 
-/* 2) 把外链语言包内联进来（产物必须是单文件，壁纸与离线阅读都靠它） */
-let inlined = 0
-h = h.replace(/<script src="(i18n\/[a-z]+\.js)"><\/script>/g, (m, rel) => {
+/* 2) 把外链语言包与前端模块内联进来（产物必须是单文件，壁纸与离线阅读都靠它） */
+let inlinedI18n = 0
+let inlinedModules = 0
+h = h.replace(/<script src="((?:i18n|modules)\/[a-z-]+\.js)"><\/script>/g, (m, rel) => {
   const f = path.join(__dirname, 'standalone', rel)
-  if (!fs.existsSync(f)) { console.log('⚠ 缺少语言包 ' + rel); return m }
-  inlined++
+  if (!fs.existsSync(f)) { console.log('⚠ 缺少前端资源 ' + rel); return m }
+  if (rel.indexOf('i18n/') === 0) inlinedI18n++
+  else inlinedModules++
   return '<script>\n/* ' + rel + ' */\n' + fs.readFileSync(f, 'utf8') + '</script>'
 })
 
 fs.mkdirSync(path.dirname(out), { recursive: true })
 fs.writeFileSync(out, h, 'utf8')
-console.log('build → ' + path.relative(process.cwd(), out) + '  ' + h.length + ' bytes  · 内联语言包 ' + inlined + ' 个')
+const leftover = (h.match(/<script[^>]+src="/g) || []).length
+console.log('build → ' + path.relative(process.cwd(), out) + '  ' + h.length + ' bytes  · 内联语言包 ' +
+  inlinedI18n + ' 个 · 内联前端模块 ' + inlinedModules + ' 个' + (leftover ? '  ⚠ 仍有 ' + leftover + ' 个外链脚本' : ''))
+if (leftover) process.exitCode = 1

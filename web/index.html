@@ -370,6 +370,254 @@ body.compact .dash{grid-template-columns:1fr}
 </div>
 
 <script>
+/* modules/format.js */
+/* 前端公共格式化 / 转义 / 颜色工具（纯函数，无页面全局依赖）。
+   浏览器里挂到 window.DSHVizFormat；Node 测试里挂到 globalThis。 */
+(function (root) {
+  'use strict'
+
+  function fmt(n) {
+    n = Math.round(n || 0)
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M'
+    return n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n)
+  }
+
+  function fmtTok(v) {
+    var x = Number(v) || 0
+    if (x >= 1e9) return (x / 1e9).toFixed(2) + 'G'
+    if (x >= 1e6) return (x / 1e6).toFixed(2) + 'M'
+    if (x >= 1e3) return (x / 1e3).toFixed(1) + 'k'
+    return String(x)
+  }
+
+  function hhmmss(ms) {
+    var d = ms ? new Date(ms) : new Date()
+    var p = function (x) { return (x < 10 ? '0' : '') + x }
+    return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds())
+  }
+
+  /* 传入当前时钟（页面在重放时用虚拟时间）；纯函数本身不读全局 */
+  function ago(ms, nowMs) {
+    if (!ms) return '—'
+    var s = (Number(nowMs) - ms) / 1000
+    if (s < 60) return s.toFixed(0) + 's'
+    if (s < 3600) return (s / 60).toFixed(0) + 'm'
+    return (s / 3600).toFixed(1) + 'h'
+  }
+
+  function esc(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+  }
+
+  function shortModel(n) {
+    n = String(n || '')
+    if (!n) return ''
+    var s = n.replace(/^deepseek-/, '')
+    if (s.length > 13) s = s.slice(0, 7) + '…' + s.slice(-5)
+    return s
+  }
+
+  function rgba(hex, a) {
+    var n = parseInt(hex.slice(1), 16)
+    return 'rgba(' + ((n >> 16) & 255) + ',' + ((n >> 8) & 255) + ',' + (n & 255) + ',' + a + ')'
+  }
+
+  function toolColor(name, a) {
+    var c = '#a8b4c4'
+    if (/^(read|glob|grep|ls)/.test(name) || name === 'read_image') c = '#7fe3c0'
+    else if (/^(write|edit)/.test(name)) c = '#ff7a5c'
+    else if (/^(bash|pwsh|job_|terminal)/.test(name)) c = '#ffc46b'
+    else if (/^(web_|cordis_)/.test(name)) c = '#8fb8ff'
+    else if (/^(skill|subagent)/.test(name)) c = '#8fd0e8'
+    return rgba(c, a)
+  }
+
+  root.DSHVizFormat = {
+    fmt: fmt, fmtTok: fmtTok, hhmmss: hhmmss, ago: ago,
+    esc: esc, shortModel: shortModel, rgba: rgba, toolColor: toolColor,
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : this)
+</script>
+<script>
+/* modules/data-channel.js */
+/* 前端数据通道：SSE / 轮询 / 重连 / 响应顺序 / 清理。
+   状态与回调全部由调用方注入，不直接读写页面全局变量。
+   - gen：传输代际（手动切换 / restart 时 +1），旧连接与旧响应一律丢弃；
+   - seq / lastApplied：自动跟随（gen 不变）时的响应顺序保护；
+   - SSE 消息会把 lastApplied 推到最新，使更早的在途轮询失效。
+   浏览器里挂到 window.DSHVizData；Node 测试里挂到 globalThis。 */
+(function (root) {
+  'use strict'
+
+  function createDataChannel(options) {
+    var opts = options || {}
+    var stateUrl = opts.stateUrl
+    var eventsUrl = opts.eventsUrl
+    var onState = opts.onState || function () { }
+    var onError = opts.onError || function () { }
+    var pollInterval = opts.pollInterval || function () { return 900 }
+    var fetchImpl = opts.fetch || (typeof root.fetch === 'function' ? root.fetch.bind(root) : null)
+    var EventSourceImpl = Object.prototype.hasOwnProperty.call(opts, 'EventSource')
+      ? opts.EventSource
+      : root.EventSource
+    var retryDelay = opts.retryDelay == null ? 1500 : Number(opts.retryDelay)
+    var maxRetries = opts.maxRetries == null ? 2 : Number(opts.maxRetries)
+
+    var gen = 0
+    var seq = 0
+    var lastApplied = 0
+    var es = null
+    var pollTimer = 0
+    var retryTimer = 0
+    var esMiss = 0
+    var fails = 0
+    var disposed = false
+
+    function urlOf(value) {
+      return String(typeof value === 'function' ? value() : value)
+    }
+
+    function clearPolling() {
+      if (pollTimer) { clearTimeout(pollTimer); pollTimer = 0 }
+    }
+
+    function clearRetry() {
+      if (retryTimer) { clearTimeout(retryTimer); retryTimer = 0 }
+    }
+
+    function closeStream() {
+      if (es) { try { es.close() } catch (e) { } es = null }
+    }
+
+    function pollMs() {
+      var v = typeof pollInterval === 'function' ? pollInterval() : pollInterval
+      return Number(v) || 900
+    }
+
+    function pull(g) {
+      g = (g == null) ? gen : g
+      if (disposed || g !== gen || !fetchImpl) return
+      var mySeq = ++seq
+      fetchImpl(urlOf(stateUrl), { cache: 'no-store' }).then(function (r) {
+        return r.json()
+      }).then(function (j) {
+        /* 代际 + 顺序双重保护：自动跟随切换时 gen 不变，靠 seq 丢弃旧响应 */
+        if (disposed || g !== gen || mySeq <= lastApplied) return
+        lastApplied = mySeq
+        onState(j)
+      }).catch(function (err) {
+        if (disposed || g !== gen || mySeq <= lastApplied) return
+        fails++
+        onError(err, { fails: fails, gen: g })
+      })
+    }
+
+    function startPolling(g) {
+      g = (g == null) ? gen : g
+      if (disposed || g !== gen || pollTimer) return
+      ;(function loop() {
+        if (disposed || g !== gen) return
+        pull(g)
+        if (disposed || g !== gen) return
+        pollTimer = setTimeout(loop, pollMs())
+      })()
+    }
+
+    function startStream(g) {
+      g = (g == null) ? gen : g
+      if (disposed || g !== gen) return
+      closeStream()
+      clearRetry()
+      if (!EventSourceImpl) { startPolling(g); return }
+      var s
+      try {
+        s = new EventSourceImpl(urlOf(eventsUrl))
+      } catch (e) {
+        startPolling(g)
+        return
+      }
+      es = s
+      s.onmessage = function (ev) {
+        if (disposed || g !== gen || s !== es) return
+        try {
+          var j = JSON.parse(ev.data)
+          lastApplied = ++seq       /* 推送比任何在途轮询都新 */
+          onState(j)
+        } catch (e) { }
+      }
+      s.onopen = function () {
+        if (!disposed && g === gen && s === es) esMiss = 0
+      }
+      s.onerror = function () {
+        if (disposed || g !== gen || s !== es) return
+        try { s.close() } catch (e) { }
+        if (es === s) es = null
+        esMiss++
+        if (esMiss <= maxRetries) {
+          retryTimer = setTimeout(function () {
+            retryTimer = 0
+            if (!disposed && g === gen) startStream(g)
+          }, retryDelay)
+        } else {
+          startPolling(g)
+        }
+      }
+    }
+
+    /* 首次加载：先取一次状态，再连 SSE（与旧实现一致） */
+    function start() {
+      if (disposed) return
+      pull()
+      startStream()
+    }
+
+    /* 手动切换会话：传输代际 +1，关旧连接/轮询，重连新会话 */
+    function restart() {
+      if (disposed) return
+      gen++
+      var g = gen
+      closeStream()
+      clearPolling()
+      clearRetry()
+      esMiss = 0
+      fails = 0
+      startStream(g)
+    }
+
+    function stop() {
+      closeStream()
+      clearPolling()
+      clearRetry()
+      esMiss = 0
+      fails = 0
+    }
+
+    function close() {
+      disposed = true
+      gen++
+      stop()
+    }
+
+    function stats() {
+      return {
+        gen: gen, streaming: !!es, polling: !!pollTimer,
+        esMiss: esMiss, fails: fails, seq: seq, lastApplied: lastApplied,
+      }
+    }
+
+    return {
+      start: start, restart: restart, pull: pull, stop: stop, close: close,
+      stats: stats,
+      currentGen: function () { return gen },
+    }
+  }
+
+  root.DSHVizData = { createDataChannel: createDataChannel }
+})(typeof globalThis !== 'undefined' ? globalThis : this)
+</script>
+<script>
 /* i18n/en.js */
 /* 英文词典：键是界面里的中文原文，值是英文。
    加新语言时复制本文件，改 dict / rules / fn 三处即可。 */
@@ -997,6 +1245,10 @@ window.__I18N.hi = {
   'use strict';
   var TAU = Math.PI * 2;
   var $ = function (id) { return document.getElementById(id); };
+  /* 公共格式化 / 转义 / 颜色工具由 modules/format.js 提供（页面内保留同名局部引用） */
+  var FMT = window.DSHVizFormat || {};
+  var fmt = FMT.fmt, fmtTok = FMT.fmtTok, hhmmss = FMT.hhmmss;
+  var esc = FMT.esc, shortModel = FMT.shortModel, rgba = FMT.rgba, toolColor = FMT.toolColor;
 
   /* ---------------- 状态：全部来自 /state ---------------- */
   var M = {
@@ -1131,7 +1383,6 @@ window.__I18N.hi = {
      ?session=<id> 是初始的窗口本地绑定（DSH 面板/书签带进来），不再写全局 CURRENT。 */
   var WATCH = '';
   try { WATCH = new URLSearchParams(location.search).get('session') || ''; } catch (e) { }
-  var DATA_GEN = 0;                 /* 传输代际：只随手动切换/重连变化 */
   var VIEW_GEN = 0;                 /* 显示代际：实际 sessionKey 变化（含自动跟随）也 +1 */
   var CALL_SEQ = 0;                 /* 工具详情的独立请求序号 */
   function fullWatchId() { return WATCH ? (/^session-/.test(WATCH) ? WATCH : 'session-' + WATCH) : ''; }
@@ -1302,15 +1553,6 @@ window.__I18N.hi = {
     });
   }
 
-  function fmt(n) {
-    n = Math.round(n || 0);
-    if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
-    return n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n);
-  }
-  function hhmmss(ms) {
-    var d = ms ? new Date(ms) : new Date(), p = function (x) { return (x < 10 ? '0' : '') + x; };
-    return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
-  }
   /* 重放：桥给出虚拟时间 vtime，页面在两轮拉取之间按速度自己推进，保证 60fps 顺滑 */
   var RP = { on: false, mode: 'seq', playing: false, speed: 50, vtime: 0, t0: 0, t1: 0, anchor: 0, pct: 0, done: false, idx: 0, total: 0 };
   function clockNow() {
@@ -1321,11 +1563,7 @@ window.__I18N.hi = {
   }
 
   function ago(ms) {
-    if (!ms) return '—';
-    var s = (clockNow() - ms) / 1000;
-    if (s < 60) return s.toFixed(0) + 's';
-    if (s < 3600) return (s / 60).toFixed(0) + 'm';
-    return (s / 3600).toFixed(1) + 'h';
+    return FMT.ago(ms, clockNow());
   }
 
   /* ---------------- 会话选择 ---------------- */
@@ -1358,9 +1596,7 @@ window.__I18N.hi = {
   });
 
   /* ---------------- 拉数据 ---------------- */
-  var fails = 0;
   function applyState(j) {
-    fails = 0;
     var incoming = (j && (j.sessionKey || (j.session && j.session.id))) || '';
     var prev = M.sessionKey || (M.session && M.session.id) || '';
     if (!j || !j.ok) {
@@ -1423,69 +1659,18 @@ window.__I18N.hi = {
       render();
   }
 
-  /* 请求顺序：自动跟随切换没有 DATA_GEN 变化，用单调序号保证旧的 /state 响应不能盖住新推送 */
-  var POLL_SEQ = 0, LAST_APPLIED_SEQ = 0;
-  function pull(gen) {
-    gen = (gen == null) ? DATA_GEN : gen;
-    if (gen !== DATA_GEN) return;
-    var seq = ++POLL_SEQ;
-    fetch(STATE_URL(), { cache: 'no-store' }).then(function (r) { return r.json() })
-      .then(function (j) {
-        if (gen !== DATA_GEN || seq <= LAST_APPLIED_SEQ) return;
-        LAST_APPLIED_SEQ = seq;
-        applyState(j);
-      })
-      .catch(function () {
-        if (gen !== DATA_GEN || seq <= LAST_APPLIED_SEQ) return;
-        fails++;
-        M.ok = false; M.state = 'OFFLINE';
-        if (fails > 1) render();
-      });
-  }
-
-  /* SSE：宿主那边变了才推一条；连不上就退回轮询。
-     每次切换会话/重连都带代际号：旧连接、旧轮询、旧响应都不能再写画面。 */
-  var ES = null, esMiss = 0, pollTimer = 0;
-  function stopData() {
-    if (ES) { try { ES.close() } catch (e) { } ES = null; }
-    if (pollTimer) { clearTimeout(pollTimer); pollTimer = 0; }
-  }
-  function startPolling(gen) {
-    gen = (gen == null) ? DATA_GEN : gen;
-    if (gen !== DATA_GEN || pollTimer) return;
-    (function loop() {
-      if (gen !== DATA_GEN) return;
-      pull(gen);
-      if (gen !== DATA_GEN) return;
-      pollTimer = setTimeout(loop, RP.on ? 160 : 900);
-    })();
-  }
-  function startStream(gen) {
-    gen = (gen == null) ? DATA_GEN : gen;
-    if (gen !== DATA_GEN) return;
-    if (ES) { try { ES.close() } catch (e) { } ES = null; }
-    if (!window.EventSource) { startPolling(gen); return }
-    var es;
-    try { es = new EventSource(API_URL('events')) } catch (e) { startPolling(gen); return }
-    ES = es;
-    es.onmessage = function (ev) {
-      if (gen !== DATA_GEN || es !== ES) return;
-      try {
-        var j = JSON.parse(ev.data);
-        LAST_APPLIED_SEQ = ++POLL_SEQ;   /* 推送比任何在途轮询都新 */
-        applyState(j);
-      } catch (e) { }
-    };
-    es.onopen = function () { if (gen === DATA_GEN && es === ES) esMiss = 0 };
-    es.onerror = function () {
-      if (gen !== DATA_GEN || es !== ES) return;
-      try { es.close() } catch (e) { }
-      if (ES === es) ES = null;
-      esMiss++;
-      if (esMiss <= 2) setTimeout(function () { if (gen === DATA_GEN) startStream(gen) }, 1500);
-      else startPolling(gen);
-    };
-  }
+  /* 数据通道：SSE / 轮询 / 重连 / 响应顺序由 modules/data-channel.js 管理。
+     页面只提供 URL、状态回调与轮询间隔，不直接操作 EventSource 或定时器。 */
+  var dataChannel = window.DSHVizData.createDataChannel({
+    stateUrl: STATE_URL,
+    eventsUrl: function () { return API_URL('events'); },
+    onState: function (j) { applyState(j); },
+    onError: function (err, info) {
+      M.ok = false; M.state = 'OFFLINE';
+      if (info && info.fails > 1) render();
+    },
+    pollInterval: function () { return RP.on ? 160 : 900; },
+  });
 
   function updateWatchUrl() {
     try {
@@ -1505,7 +1690,7 @@ window.__I18N.hi = {
   }
 
   /* 实际显示会话变了（手动切换或自动跟随）：
-     旧详情、重放 UI、提示、动画作废；但不触碰 SSE 连接（那是 DATA_GEN 的事）。 */
+     旧详情、重放 UI、提示、动画作废；但不触碰 SSE 连接（传输代际由 data-channel 管理）。 */
   function invalidateView() {
     VIEW_GEN++;
     CALL_SEQ++;
@@ -1540,10 +1725,7 @@ window.__I18N.hi = {
     id = id || '';
     if (id === WATCH) return;
     WATCH = id;
-    DATA_GEN++;
-    var gen = DATA_GEN;
-    stopData();
-    esMiss = 0; fails = 0;
+    dataChannel.restart();
     updateWatchUrl();
     var sel = $('pick');
     if (sel) {
@@ -1552,33 +1734,10 @@ window.__I18N.hi = {
       sel.dataset.auto = WATCH ? '' : '1';
     }
     resetForSwitch();
-    startStream(gen);
   }
 
   /* ---------------- 表格 ---------------- */
   function cell(v) { return '<span>' + (v == null ? '' : v) + '</span>' }
-  /* 用户输入的文本要转义，否则里面的 < > & 会把表格结构打坏 */
-  /* token 数缩写：2917 → 2.9k */
-  function fmtTok(v) {
-    var x = Number(v) || 0;
-    if (x >= 1e9) return (x / 1e9).toFixed(2) + 'G';
-    if (x >= 1e6) return (x / 1e6).toFixed(2) + 'M';
-    if (x >= 1e3) return (x / 1e3).toFixed(1) + 'k';
-    return String(x);
-  }
-  /* 模型名太长会撑破表格：只留后半段，完整值放 title */
-  function shortModel(n) {
-    n = String(n || '');
-    if (!n) return '';
-    var s = n.replace(/^deepseek-/, '');     /* deepseek-v4.1-flash → v4.1-flash */
-    if (s.length > 13) s = s.slice(0, 7) + '…' + s.slice(-5);
-    return s;
-  }
-  function esc(s) {
-    return String(s == null ? '' : s)
-      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
-  }
 
   /* ---------------- 多语言：中文是源，英文覆盖 ---------------- */
   /* 六种语言：中文是原文，其余走 i18n/<lang>.js 的词典 */
@@ -1976,22 +2135,6 @@ window.__I18N.hi = {
   var webC = null, webR = 0, pulse = 0, lastToolCount = -1;
 
 
-  /* 工具按类型着色：刻意避开 ① 白、② 粉(#f0a6c6)、③ 紫(#b28cff)，否则会和上层环混在一起
-     命令=琥珀（工具环的主色）、写=橙、读=薄荷、网络=蓝、技能类=天蓝、其他=冷灰 */
-  function toolColor(name, a) {
-    var c = '#a8b4c4';
-    if (/^(read|glob|grep|ls)/.test(name) || name === 'read_image') c = '#7fe3c0';
-    else if (/^(write|edit)/.test(name)) c = '#ff7a5c';
-    else if (/^(bash|pwsh|job_|terminal)/.test(name)) c = '#ffc46b';
-    else if (/^(web_|cordis_)/.test(name)) c = '#8fb8ff';
-    else if (/^(skill|subagent)/.test(name)) c = '#8fd0e8';
-    return rgba(c, a);
-  }
-
-  function rgba(hex, a) {
-    var n = parseInt(hex.slice(1), 16);
-    return 'rgba(' + ((n >> 16) & 255) + ',' + ((n >> 8) & 255) + ',' + (n & 255) + ',' + a + ')';
-  }
   function measure() {
     var z = document.querySelector('.rings').getBoundingClientRect();
     G.box = { left: z.left, top: z.top, right: z.right, bottom: z.bottom };
@@ -3259,7 +3402,7 @@ window.__I18N.hi = {
           return;
         }
         setReplayNotice('');
-        return pull(DATA_GEN);
+        return dataChannel.pull();
       })
       .catch(function () { });
   }
@@ -3709,8 +3852,7 @@ window.__I18N.hi = {
     /* 手动选择只改本窗口；不再调用全局 /select */
     switchSession(e.target.value || '');
   });
-  pull(DATA_GEN);
-  startStream(DATA_GEN);
+  dataChannel.start();
   requestAnimationFrame(function (ts) { last = ts; requestAnimationFrame(frame); });
 })();
 </script>

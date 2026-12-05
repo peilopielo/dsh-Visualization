@@ -14,6 +14,7 @@ const path = require('node:path')
 const ROOT = path.join(__dirname, '..')
 const PAGE = path.join(ROOT, 'standalone', 'instrument.html')
 const I18N = path.join(ROOT, 'standalone', 'i18n')
+const MODULES = path.join(ROOT, 'standalone', 'modules')
 
 function readBody(req, limit) {
   return new Promise((resolve) => {
@@ -40,6 +41,7 @@ function startServer(opts) {
     short: 'mock0000',
     mtime: Date.now()
   }]
+  const pageFile = opts.pagePath || PAGE
   let defaultSession = opts.defaultSession || (sessions[0] && sessions[0].id) || '__default__'
   const delays = Object.assign({}, opts.delays || {})
   const defaultDelay = Number(opts.stateDelayMs || 0)
@@ -102,7 +104,7 @@ function startServer(opts) {
     const q = new URLSearchParams(qi >= 0 ? full.slice(qi + 1) : '')
 
     if (url === '/' || url === '/index.html' || url === '/instrument.html') {
-      fs.readFile(PAGE, (err, buf) => {
+      fs.readFile(pageFile, (err, buf) => {
         if (err) {
           res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' })
           res.end('页面读不到：' + err.message)
@@ -114,10 +116,11 @@ function startServer(opts) {
       return
     }
 
-    if (url.indexOf('/i18n/') === 0) {
+    if (url.indexOf('/i18n/') === 0 || url.indexOf('/modules/') === 0) {
+      const dir = url.indexOf('/i18n/') === 0 ? I18N : MODULES
       const name = path.basename(url)
-      const file = path.join(I18N, name)
-      if (!/^[a-z]+\.js$/.test(name) || !fs.existsSync(file)) {
+      const file = path.join(dir, name)
+      if (!/^[a-z][a-z-]*\.js$/.test(name) || !fs.existsSync(file)) {
         res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
         res.end('not found')
         return
