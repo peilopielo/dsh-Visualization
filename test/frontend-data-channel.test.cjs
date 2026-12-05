@@ -174,3 +174,51 @@ test('没有 EventSource 时直接使用轮询', async function () {
   assert.ok(calls >= 1)
   x.ch.close()
 })
+
+test('成功应用状态后重置连续失败计数', async function () {
+  const x = makeChannel()
+  x.ch.pull()
+  x.f.calls[0].reject(new Error('first'))
+  await tick()
+  assert.strictEqual(x.errors.length, 1)
+  assert.strictEqual(x.errors[0].info.fails, 1)
+
+  x.ch.pull()
+  x.f.calls[1].resolve({ id: 'ok' })
+  await tick()
+  assert.deepStrictEqual(x.states, [{ id: 'ok' }])
+  assert.strictEqual(x.ch.stats().fails, 0, '成功应用后 fails 应归零')
+
+  x.ch.pull()
+  x.f.calls[2].reject(new Error('second'))
+  await tick()
+  assert.strictEqual(x.errors.length, 2)
+  assert.strictEqual(x.errors[1].info.fails, 1, '不连续的失败不应累计')
+  x.ch.close()
+})
+
+test('stop 使已发出的异步请求失效，迟到的响应不回调', async function () {
+  const x = makeChannel()
+  x.ch.start()
+  const es = FakeES.instances[0]
+  assert.strictEqual(x.ch.stats().streaming, true)
+
+  x.ch.stop()
+  assert.strictEqual(es.closed, true, 'stop 应关闭 SSE')
+  assert.strictEqual(x.ch.stats().gen, 1, 'stop 应推进传输代际')
+  assert.strictEqual(x.ch.stats().polling, false)
+
+  x.f.calls[0].resolve({ id: 'late-poll' })
+  es.emit({ id: 'late-sse' })
+  await tick()
+  assert.deepStrictEqual(x.states, [], 'stop 后迟到的状态不能应用')
+  assert.deepStrictEqual(x.errors, [], 'stop 后迟到的错误不能回调')
+
+  /* 再停一次，覆盖在途错误的场景 */
+  x.ch.pull()
+  const pending = x.f.calls[x.f.calls.length - 1]
+  x.ch.stop()
+  pending.reject(new Error('late-error'))
+  await tick()
+  assert.deepStrictEqual(x.errors, [], 'stop 后迟到的错误不能触发 onError')
+})

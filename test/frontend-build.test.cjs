@@ -8,8 +8,9 @@
 const test = require('node:test')
 const assert = require('node:assert')
 const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
-const { execFileSync } = require('node:child_process')
+const { execFileSync, spawnSync } = require('node:child_process')
 
 const ROOT = path.join(__dirname, '..')
 const SRC = path.join(ROOT, 'standalone', 'instrument.html')
@@ -49,4 +50,41 @@ test('连续两次构建产物一致', function () {
   execFileSync(process.execPath, [BUILD], { cwd: ROOT, stdio: 'ignore' })
   const b = fs.readFileSync(OUT, 'utf8')
   assert.strictEqual(a, b, '构建应可重复，无时间戳/随机内容')
+})
+
+test('模块缺失时构建失败，且不覆盖上一次有效产物', function () {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dshviz-build-'))
+  try {
+    fs.mkdirSync(path.join(tmp, 'standalone', 'modules'), { recursive: true })
+    fs.mkdirSync(path.join(tmp, 'web'), { recursive: true })
+    fs.copyFileSync(BUILD, path.join(tmp, 'build.cjs'))
+    fs.copyFileSync(SRC, path.join(tmp, 'standalone', 'instrument.html'))
+    fs.cpSync(path.join(ROOT, 'standalone', 'i18n'), path.join(tmp, 'standalone', 'i18n'), { recursive: true })
+    /* 故意只放 format.js，缺 data-channel.js */
+    fs.copyFileSync(
+      path.join(ROOT, 'standalone', 'modules', 'format.js'),
+      path.join(tmp, 'standalone', 'modules', 'format.js')
+    )
+    const oldHtml = '<!doctype html><title>old valid build</title>'
+    fs.writeFileSync(path.join(tmp, 'web', 'index.html'), oldHtml, 'utf8')
+
+    let r = spawnSync(process.execPath, [path.join(tmp, 'build.cjs')], { cwd: tmp, encoding: 'utf8' })
+    assert.notStrictEqual(r.status, 0, '缺模块时构建应失败')
+    assert.match(String(r.stderr || ''), /build 失败|缺少/, '应说明失败原因')
+    assert.strictEqual(fs.readFileSync(path.join(tmp, 'web', 'index.html'), 'utf8'), oldHtml,
+      '失败时不能破坏上一次有效产物')
+
+    /* 补齐模块后应成功覆盖 */
+    fs.copyFileSync(
+      path.join(ROOT, 'standalone', 'modules', 'data-channel.js'),
+      path.join(tmp, 'standalone', 'modules', 'data-channel.js')
+    )
+    r = spawnSync(process.execPath, [path.join(tmp, 'build.cjs')], { cwd: tmp, encoding: 'utf8' })
+    assert.strictEqual(r.status, 0, '模块齐全后应构建成功：' + String(r.stderr || ''))
+    const html = fs.readFileSync(path.join(tmp, 'web', 'index.html'), 'utf8')
+    assert.notStrictEqual(html, oldHtml)
+    assert.match(html, /createDataChannel/)
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }) } catch (e) { }
+  }
 })

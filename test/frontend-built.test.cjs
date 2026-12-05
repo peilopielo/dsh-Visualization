@@ -1,5 +1,5 @@
 /* 构建后的发行页面回归：web/index.html 必须是单文件（无外链 script），
- * 模块已内联，且能在 mock 宿主下正常渲染。 */
+ * 模块已内联，且能在 mock 宿主下正常渲染；同时验证挂在 /dsh-visualization 前缀下。 */
 'use strict'
 const test = require('node:test')
 const assert = require('node:assert')
@@ -12,13 +12,13 @@ const { startServer } = require('./frontend-server.cjs')
 
 const ROOT = path.join(__dirname, '..')
 const BUILT = path.join(ROOT, 'web', 'index.html')
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-test('构建后的发行页面可独立运行（单文件、模块内联）', { timeout: 120000 }, async function () {
+async function verifyBuilt(opts) {
   execFileSync(process.execPath, [path.join(ROOT, 'build.cjs')], { cwd: ROOT, stdio: 'ignore' })
   const server = await startServer({
     state: fixtures.finishedState(),
     pagePath: BUILT,
+    basePath: opts.basePath || '',
   })
   let page = null
   const errors = []
@@ -29,8 +29,8 @@ test('构建后的发行页面可独立运行（单文件、模块内联）', { 
       errors.push(d ? ((d.exception && (d.exception.description || d.exception.value)) || d.text || 'unknown') : 'unknown')
     })
     await page.setViewport(1400, 900)
-    await page.navigate(server.url + '/?debug=1')
-    await page.waitFor('window.__M && window.__M.ok === true', { timeout: 10000, label: '发行页面首帧' })
+    await page.navigate(server.url + opts.path + '?debug=1')
+    await page.waitFor('window.__M && window.__M.ok === true', { timeout: 20000, label: '发行页面首帧' })
     await page.raf(2)
 
     const info = await page.evaluate(`(function () {
@@ -43,7 +43,8 @@ test('构建后的发行页面可独立运行（单文件、模块内联）', { 
         data: typeof window.DSHVizData === 'object' && typeof window.DSHVizData.createDataChannel === 'function',
         rings: r ? { w: r.width, h: r.height } : null,
         turn: window.__M.turn,
-        sessionKey: window.__M.sessionKey
+        sessionKey: window.__M.sessionKey,
+        pathname: location.pathname
       };
     })()`)
     assert.strictEqual(info.externalScripts, 0, '发行页面不应再有外链脚本')
@@ -52,9 +53,20 @@ test('构建后的发行页面可独立运行（单文件、模块内联）', { 
     assert.ok(info.rings && info.rings.w > 0 && info.rings.h > 0, '.rings 应有尺寸')
     assert.strictEqual(info.turn, 3)
     assert.strictEqual(errors.length, 0, '发行页面不应有 JS 异常：' + errors.join(' | '))
-    await sleep(20)
+    return info
   } finally {
     if (page) { try { await page.close() } catch (e) { } }
     try { await server.close() } catch (e) { }
   }
+}
+
+test('构建后的发行页面可独立运行（单文件、模块内联）', { timeout: 120000 }, async function () {
+  const info = await verifyBuilt({ path: '/' })
+  assert.strictEqual(info.pathname, '/')
+})
+
+test('构建页面在宿主 /dsh-visualization 前缀下可用', { timeout: 120000 }, async function () {
+  const info = await verifyBuilt({ basePath: '/dsh-visualization', path: '/dsh-visualization/' })
+  assert.strictEqual(info.pathname, '/dsh-visualization/')
+  assert.strictEqual(info.turn, 3)
 })

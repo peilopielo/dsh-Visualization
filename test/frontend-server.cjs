@@ -42,6 +42,7 @@ function startServer(opts) {
     mtime: Date.now()
   }]
   const pageFile = opts.pagePath || PAGE
+  const basePath = String(opts.basePath || '').replace(/\/+$/, '')
   let defaultSession = opts.defaultSession || (sessions[0] && sessions[0].id) || '__default__'
   const delays = Object.assign({}, opts.delays || {})
   const defaultDelay = Number(opts.stateDelayMs || 0)
@@ -100,8 +101,12 @@ function startServer(opts) {
   const server = http.createServer(async (req, res) => {
     const full = String(req.url || '/')
     const qi = full.indexOf('?')
-    const url = qi >= 0 ? full.slice(0, qi) : full
+    let url = qi >= 0 ? full.slice(0, qi) : full
     const q = new URLSearchParams(qi >= 0 ? full.slice(qi + 1) : '')
+    /* 模拟插件挂在 /dsh-visualization 前缀下：剥掉前缀后按根路径路由 */
+    if (basePath && (url === basePath || url.indexOf(basePath + '/') === 0)) {
+      url = url.slice(basePath.length) || '/'
+    }
 
     if (url === '/' || url === '/index.html' || url === '/instrument.html') {
       fs.readFile(pageFile, (err, buf) => {

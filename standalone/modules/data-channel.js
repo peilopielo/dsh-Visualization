@@ -62,6 +62,7 @@
         /* 代际 + 顺序双重保护：自动跟随切换时 gen 不变，靠 seq 丢弃旧响应 */
         if (disposed || g !== gen || mySeq <= lastApplied) return
         lastApplied = mySeq
+        fails = 0                 /* 成功应用状态后，连续失败计数归零 */
         onState(j)
       }).catch(function (err) {
         if (disposed || g !== gen || mySeq <= lastApplied) return
@@ -100,6 +101,7 @@
         try {
           var j = JSON.parse(ev.data)
           lastApplied = ++seq       /* 推送比任何在途轮询都新 */
+          fails = 0                 /* 成功应用状态后，连续失败计数归零 */
           onState(j)
         } catch (e) { }
       }
@@ -129,31 +131,35 @@
       startStream()
     }
 
+    /* 作废当前传输代际：关闭连接/轮询、清重试，并让已发出的异步请求失效 */
+    function invalidateTransport() {
+      gen++
+      closeStream()
+      clearPolling()
+      clearRetry()
+    }
+
     /* 手动切换会话：传输代际 +1，关旧连接/轮询，重连新会话 */
     function restart() {
       if (disposed) return
-      gen++
-      var g = gen
-      closeStream()
-      clearPolling()
-      clearRetry()
+      invalidateTransport()
       esMiss = 0
       fails = 0
-      startStream(g)
+      startStream(gen)
     }
 
     function stop() {
-      closeStream()
-      clearPolling()
-      clearRetry()
+      invalidateTransport()
       esMiss = 0
       fails = 0
     }
 
     function close() {
+      if (disposed) return
       disposed = true
-      gen++
-      stop()
+      invalidateTransport()
+      esMiss = 0
+      fails = 0
     }
 
     function stats() {
