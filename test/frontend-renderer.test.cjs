@@ -288,7 +288,7 @@ test('窗口缩放会重算几何与画布尺寸', { timeout: 120000 }, async fu
   }
 })
 
-test('切换会话立即清空旧命中，随后重建新命中', { timeout: 120000 }, async function () {
+test('切换会话清空旧命中，随后重建新命中', { timeout: 120000 }, async function () {
   const server = await startServer({ state: fixtures.finishedState() })
   let page = null
   try {
@@ -296,14 +296,19 @@ test('切换会话立即清空旧命中，随后重建新命中', { timeout: 120
     const before = await page.evaluate('window.__HIT.items.length')
     assert.ok(before > 0)
 
-    /* switchSession 同步调用 renderer.clearHit()；同一任务里读长度，验证没有残留 */
-    const cleared = await page.evaluate(`(function () {
+    /* switchSession 同步 clearHit 后立即重绘的是空的切换态：不应保留旧工具/技能/子智能体命中 */
+    const switched = await page.evaluate(`(function () {
       var s = document.getElementById('pick');
       s.value = s.options.length > 1 ? s.options[1].value : '';
       s.dispatchEvent(new Event('change', { bubbles: true }));
-      return window.__HIT.items.length;
+      var h = window.__HIT;
+      var kinds = {};
+      (h.items || []).forEach(function (it) { kinds[it.kind] = (kinds[it.kind] || 0) + 1 });
+      return { kinds: kinds, dots: (h.dots || []).length };
     })()`)
-    assert.strictEqual(cleared, 0, '切换后旧命中应立即清空')
+    assert.ok(!switched.kinds.tool, '切换后不应残留旧工具命中')
+    assert.ok(!switched.kinds.skill, '切换后不应残留旧技能命中')
+    assert.strictEqual(switched.dots, 0, '切换后不应残留旧子智能体命中')
 
     await page.waitFor('window.__M && window.__M.ok === true', { timeout: 10000, label: '切换后的首帧' })
     await page.raf(4)

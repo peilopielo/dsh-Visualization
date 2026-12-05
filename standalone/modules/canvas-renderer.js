@@ -19,6 +19,8 @@
     var VW = 0, VH = 0, DPR = 1
     var G = { ox: 0, oy: 0, base: 0, rad: [0, 0, 0, 0] }
     var webC = null, webR = 0, pulse = 0, lastToolCount = -1
+    var lastDrawT = 0
+    var drawCount = 0
     var X2 = null
     var HIT = { ox: 0, oy: 0, items: [], dots: [], ok: false }
     /* 连线/动画跨帧状态 */
@@ -100,8 +102,12 @@
     var cn = env.cn || function (map, key) { return (map && map[key]) || key; };
     var rotOf = env.rotOf || function () { return 0; };
     var clockNow = env.clockNow || Date.now;
+    var dt = lastDrawT ? Math.min(0.1, Math.max(0, t - lastDrawT)) : (1 / 60);
+    lastDrawT = t;
+    drawCount++;
     if (lastToolCount !== M.toolCount) { pulse = 1; lastToolCount = M.toolCount; }
-    pulse *= 0.92;
+    /* 按真实时间衰减：60/30 FPS 下同样的 0.92/帧 视觉时长 */
+    pulse *= Math.pow(0.92, dt * 60);
     var X = ctx;
   X2 = ctx;
     HIT.items = [];
@@ -1118,6 +1124,12 @@
       return out
     }
 
+    /* 测试/诊断：绘制计数、时间步与当前脉冲衰减值 */
+    function stats() {
+      return { draws: drawCount, lastT: lastDrawT, pulse: pulse, lastToolCount: lastToolCount }
+    }
+    function pulseValue() { return pulse }
+
     return {
       draw: draw,
       resize: resize,
@@ -1126,6 +1138,8 @@
       clearChain: clearChain,
       reset: reset,
       activity: activity,
+      stats: stats,
+      pulse: pulseValue,
       geometry: function () { return G },
       hit: HIT,
     }
