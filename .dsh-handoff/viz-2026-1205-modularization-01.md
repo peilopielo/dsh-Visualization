@@ -56,7 +56,8 @@
 
 - `files` 增加 `"lib"`，发行包包含 `lib/event-fold.cjs`、`lib/zstd.cjs`。
 - 测试命令：
-  - `test` / `test:frontend` 加 `--test-concurrency=1`：两个浏览器测试文件并行时偶发挂住（Windows 下多浏览器资源竞争），串行后稳定；`test:host` 也统一串行。
+  - `test` / `test:frontend` 加 `--test-force-exit`：Edge 的 crashpad/utility 子进程在主进程退出后偶发继续持有 CDP 管道，Node 会在“所有用例已通过”后卡住不退出；force-exit 只控制测试进程的退出，不改变断言与失败码。
+  - `test` / `test:frontend` 加 `--test-concurrency=1`：两个浏览器测试文件并行时偶发资源竞争，串行后稳定；`test:host` 也统一串行。
   - `test` / `test:host` 纳入 `test/modules.test.cjs`。
 
 ## 一致性验证（重构前后）
@@ -74,7 +75,7 @@
 | 项 | 结果 |
 | --- | --- |
 | `node --test test/modules.test.cjs` | 3 pass / 0 fail |
-| `npm.cmd test` | **62 pass / 0 fail**（34 host + 4 shot + 24 frontend，约 54s） |
+| `npm.cmd test` | **62 pass / 0 fail**（34 host + 4 shot + 24 frontend，约 55–60s，force-exit 正常退出） |
 | `npm.cmd run test:host` | 34 pass / 0 fail（约 6s，无真实网络） |
 | `npm.cmd run test:http` | 3 pass / 0 fail |
 | `node build.cjs` | `web/index.html` 170012 字符（与重构前一致，无页面改动） |
@@ -94,7 +95,8 @@
 
 - 本轮是纯搬迁：算法逐字保留，黄金快照与原有 62 项测试均通过；没有新增第三方依赖。
 - `lib/` 进入发行包，插件加载 `fold.cjs` 时会一并加载两个模块；Node 版本要求不变（zstd 仍需 Node ≥ 22.15）。
-- 测试命令串行化会让 `npm test` 变慢（约 54s），这是为了规避 Windows 下并行浏览器测试偶发挂起；不是产品运行时开销。
+- 测试命令串行化会让 `npm test` 变慢（约 55–60s），`--test-force-exit` 用于规避 Windows 下 Edge 辅助进程持有 CDP 管道的既有问题；两者都不是产品运行时开销，也不会掩盖断言失败（失败仍返回非零）。
+- force-exit 之后偶见 Edge crashpad/utility 辅助进程短暂残留（`dsh-shot-*` 配置目录会删除）；不影响下一次运行。
 - 工单基线 `4843181` 与实际起点 `51edd77` 之间只差 AGENTS 私有化提交；本轮未触碰 AGENTS 文件（已本地忽略）。
 
 ## 状态
