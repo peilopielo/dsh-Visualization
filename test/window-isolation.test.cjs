@@ -194,3 +194,27 @@ test('显式会话支持子智能体目录，查看它不影响全局跟随', as
   const stop = await callHandle('/replay?action=stop&session=' + CHILD)
   assert.strictEqual(stop.body.ok, true)
 })
+
+test('/focus、/select、/sessions 的全局跟随语义保持不变', async function () {
+  await callHandle('/select?session=')   /* 先回到自动 */
+  const focused = await callHandle('/focus?session=' + B.replace('session-', ''))
+  assert.strictEqual(focused.body.ok, true)
+  assert.strictEqual(focused.body.viewed, B)
+
+  const viaViewed = await callHandle('/state')
+  assert.strictEqual(viaViewed.body.session.id, B, 'VIEWED 优先于自动跟随')
+  assert.strictEqual(viaViewed.body.autoFollow, true, 'CURRENT 为空时 autoFollow 仍为 true')
+
+  await callHandle('/select?session=' + A)
+  const pinned = await callHandle('/state')
+  assert.strictEqual(pinned.body.session.id, A)
+  assert.strictEqual(pinned.body.autoFollow, false, 'CURRENT 固定时 autoFollow 为 false')
+  const sess = await callHandle('/sessions')
+  assert.strictEqual(sess.body.auto, false)
+  assert.strictEqual(sess.body.current.id, A)
+
+  /* 非法/不存在的 focus 不改变已有 VIEWED */
+  const bad = await callHandle('/focus?session=ffffffff-ffff-ffff-ffff-ffffffffffff')
+  assert.strictEqual(bad.body.ok, false)
+  assert.strictEqual(bad.body.viewed, B, '失败的 focus 不应清掉之前的 VIEWED')
+})

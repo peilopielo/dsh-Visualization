@@ -20,272 +20,16 @@ const { makeFolder, fold, concurrency, shortArgs } = require('./lib/event-fold.c
 const { createNotifier } = require('./lib/notifier.cjs')
 
 const PORT = 0
-/* CURRENT = 当前盯着的会话 id；null 表示"自动跟最新"。可以在页面上切换。 */
-let CURRENT = null
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const SESSIONS_ROOT = process.env.DSHVIZ_SESSIONS_ROOT || path.join(DSH_HOME, 'sessions')
 const PROJ_CACHE = path.join(DSH_HOME, 'storages', 'session_projcache', 'sessions')
+const { createSessionRegistry } = require('./lib/session-registry.cjs')
+const registry = createSessionRegistry({ sessionsRoot: SESSIONS_ROOT, projCache: PROJ_CACHE })
+const { listSessions, findById, logFileOf, resolveSession, pickSession, noteViewed, followInfo, childSessionsOf } = registry
 /* 显示选项：跟着插件走，不跟着浏览器——面板、壁纸、任意浏览器共用同一份 */
 const PREFS_FILE = path.join(DSH_HOME, 'dsh-visualization-prefs.json')
 const PAGE = path.join(__dirname, 'web', 'index.html')
 
-
-/* ---------------- 找会话文件 ---------------- */
-function workspaceDir(cwd) {
-  const enc = '--' + cwd.replace(/[:\\/]+/g, '-').replace(/^-+|-+$/g, '') + '--'
-  const p = path.join(SESSIONS_ROOT, enc)
-  if (fs.existsSync(p)) return p
-  const base = path.basename(cwd).toLowerCase()
-  const hit = fs.readdirSync(SESSIONS_ROOT).find((d) => d.toLowerCase().includes(base))
-  return hit ? path.join(SESSIONS_ROOT, hit) : null
-}
-
-/* 列出所有会话（跨工作区），按最近写盘排序 */
-/* 会话日志文件名带版本号（session.v4.jsonl.zstd）。DSH 升版后不要直接失效，
-   取目录里版本号最大的那个。 */
-function logFileOf(dirPath) {
-  let best = null, bestV = -1
-  try {
-    const names = fs.readdirSync(dirPath)
-    for (const nm of names) {
-      const m = /^session\.v(\d+)\.jsonl\.zstd$/.exec(nm)
-      if (!m) continue
-      const v = Number(m[1])
-      if (v > bestV) { bestV = v; best = nm }
-    }
-  } catch (e) { }
-  return best ? path.join(dirPath, best) : path.join(dirPath, 'session.v4.jsonl.zstd')
-}
-
-let LIST_CACHE = { at: 0, all: null }
-const LIST_TTL = 2000
-
-function listSessions(limit) {
-  const now = Date.now()
-  if (LIST_CACHE.all && now - LIST_CACHE.at < LIST_TTL) {
-    return limit ? LIST_CACHE.all.slice(0, limit) : LIST_CACHE.all.slice()
-  }
-  const all = listSessionsRaw(0)
-  LIST_CACHE = { at: now, all: all }
-  return limit ? all.slice(0, limit) : all.slice()
-}
-
-function listSessionsRaw(limit) {
-  const out = []
-  let dirs = []
-  try { dirs = fs.readdirSync(SESSIONS_ROOT) } catch (e) { return out }
-  for (const ws of dirs) {
-    let ids = []
-    try { ids = fs.readdirSync(path.join(SESSIONS_ROOT, ws)) } catch (e) { continue }
-    for (const id of ids) {
-      if (!id.startsWith('session-')) continue
-      const file = logFileOf(path.join(SESSIONS_ROOT, ws, id))
-      let st
-      try { st = fs.statSync(file) } catch (e) { continue }
-      out.push({ id, ws, file, mtime: st.mtimeMs, bytes: st.size })
-    }
-  }
-  out.sort((a, b) => b.mtime - a.mtime)
-  const top = out.slice(0, limit || 40)
-  /* 从投影缓存的前几百字节里抠出真实 cwd（比解码目录名靠谱） */
-  for (const s of top) {
-    s.cwd = ''
-    try {
-      const fd = fs.openSync(path.join(PROJ_CACHE, s.id + '.json'), 'r')
-      const buf = Buffer.alloc(700)
-      const n = fs.readSync(fd, buf, 0, 700, 0)
-      fs.closeSync(fd)
-      const m = buf.slice(0, n).toString('utf8').match(/"cwd":\s*"((?:[^"\\]|\\.)*)"/)
-      if (m) s.cwd = JSON.parse('"' + m[1] + '"')
-    } catch (e) { }
-    s.short = s.id.replace('session-', '').slice(0, 8)
-    if (!s.cwd) s.cwd = s.ws.replace(/^--|--$/g, '')
-    delete s.file
-  }
-  return top
-}
-
-function findById(id) {
-  const want = 'session-' + String(id).replace(/^session-/, '')
-  let dirs = []
-  try { dirs = fs.readdirSync(SESSIONS_ROOT) } catch (e) { return null }
-  for (const ws of dirs) {
-    const file = logFileOf(path.join(SESSIONS_ROOT, ws, want))
-    try {
-      const st = fs.statSync(file)
-      return { id: want, ws, file, mtime: st.mtimeMs }
-    } catch (e) { }
-  }
-  return null
-}
-
-/* 显式会话解析：主会话目录（session-*）和子会话目录（裸 uuid）都要认。
-   返回带前缀的 id（主会话）或裸 id（子会话），与 SESSIONS 的 key 一致。 */
-function resolveSession(id) {
-  const raw = String(id || '').replace(/^session-/, '')
-  if (!raw) return null
-  const hit = locateAnySession(id)
-  if (!hit) return null
-  return {
-    id: hit.isChild ? raw : 'session-' + raw,
-    ws: hit.ws, file: hit.file, mtime: hit.mtime, isChild: !!hit.isChild
-  }
-}
-
-/* 自动跟随的"粘性"状态：
-   - AUTO.id  当前跟随的会话
-   - AUTO.liveAt 它最后一次有写入的时间
-   规则：多个会话同时在活动时，不追最新的，咬住当前这个；
-        等它安静 AUTO_IDLE_MS 之后才让位给新的活跃会话。 */
-const AUTO = { id: null, liveAt: 0, since: 0 }
-/* 面板正在显示哪个会话（由 client.js 每秒上报一次）。
-   固定端口（壁纸 / 浏览器标签）就跟着它走，不再自己挑"最新的"。 */
-const VIEWED = { id: null, at: 0 }
-const VIEWED_TTL = 6 * 3600 * 1000   /* 6 小时内有效 */
-
-/* 由宿主事件调用：用户在某会话里发了消息、或在左侧栏选中了它 = 他现在正在这个会话里 */
-const META_CACHE = new Map()   /* id → { key, parent } */
-/* 子会话的目录名不带 session- 前缀，findById 找不到它们；这里两种都试 */
-function locateAnySession(id) {
-  const raw = String(id || '').replace(/^session-/, '')
-  let dirs = []
-  try { dirs = fs.readdirSync(SESSIONS_ROOT) } catch (e) { return null }
-  for (const ws of dirs) {
-    for (const cand of ['session-' + raw, raw]) {
-      const file = logFileOf(path.join(SESSIONS_ROOT, ws, cand))
-      try {
-        const st = fs.statSync(file)
-        return { id: raw, ws, file, mtime: st.mtimeMs, isChild: cand === raw }
-      } catch (e) { /* 试下一个 */ }
-    }
-  }
-  return null
-}
-
-/* 读一次首条事件，拿到 isChild / origin / depth（带缓存） */
-function sessionMeta(id) {
-  const hit = locateAnySession(id)
-  if (!hit || !hit.file) return null
-  let st = null
-  try { st = fs.statSync(hit.file) } catch (e) { return null }
-  const key = st.mtimeMs + ':' + st.size
-  const cached = META_CACHE.get('meta:' + id)
-  if (cached && cached.key === key) return cached.data
-  const ev = firstSessionEvent(hit.file)
-  const sd = ev ? (ev.type === 'session' ? (ev.data || ev) : (ev.data || ev)) : null
-  const data = {
-    isChild: !!hit.isChild,
-    origin: (sd && sd.origin) || '',
-    depth: (sd && sd.delegationDepth) || 0,
-    parent: (sd && sd.parentSession) || null,
-  }
-  META_CACHE.set('meta:' + id, { key, data })
-  return data
-}
-
-function sessionParent(id) {
-  const hit = locateAnySession(id)
-  if (!hit || !hit.file) return null
-  if (hit.isChild) return '(subagent)'   /* 目录名没有前缀 = 子会话 */
-
-  /* 主会话也可能自己声明 parentSession（比如是某个会话的子智能体） */
-  const hit2 = hit
-  let st = null
-  try { st = fs.statSync(hit2.file) } catch (e) { return null }
-  const key = st.mtimeMs + ':' + st.size
-  const cached = META_CACHE.get(id)
-  if (cached && cached.key === key) return cached.parent
-  const ev = firstSessionEvent(hit2.file)
-  const sd = ev && (ev.type === 'session' ? (ev.data || ev) : (ev.data || ev))
-  const parent = (sd && sd.parentSession) || null
-  META_CACHE.set(id, { key, parent })
-  return parent
-}
-
-function noteViewed(id) {
-  const raw = String(id || '').replace(/^session-/, '')
-  if (!/^[0-9a-f][0-9a-f-]{7,}$/i.test(raw)) return false
-  const full = 'session-' + raw
-  /* 只排除"真·子智能体"：目录名无前缀，或首条事件声明 origin=subagent / depth>0。
-     注意不能只看 parentSession —— 分叉（fork）也可能带它，那是用户主动打开的会话。 */
-  let meta = null
-  try { meta = sessionMeta(full) } catch (e) { meta = null }
-  if (meta && (meta.isChild || meta.origin === 'subagent' || (meta.depth || 0) > 0)) return false
-  VIEWED.id = full
-  VIEWED.at = Date.now()
-  return true
-}
-const LIVE_MS = 12000       /* 12 秒内有写入 = 正在活动 */
-const IDLE_MS = 45000       /* 跟随目标安静 45 秒才换 */
-
-function activeIds(list) {
-  const now = Date.now()
-  const live = list.filter((s) => now - s.mtime < LIVE_MS)
-  return { live, now }
-}
-
-function pickSession() {
-  if (CURRENT) {
-    const hit = findById(CURRENT)
-    if (hit) { AUTO.id = null; return hit }
-  }
-  /* 0) 面板正在看某个会话 → 就跟着它（壁纸、独立浏览器页也一致） */
-  if (VIEWED.id && (Date.now() - VIEWED.at) < VIEWED_TTL) {
-    const v = findById(VIEWED.id)
-    if (v) { AUTO.id = VIEWED.id; return v }
-  }
-
-  /* 插件跑在 harness 进程里，cwd 不是用户工作区 —— 跨工作区按最近写盘排序 */
-  const list = listSessions(0)
-  if (!list.length) return null
-  const { live, now } = activeIds(list)
-
-  /* 1) 已有跟随目标：它还在活动，或者安静得不够久 → 咬住不放 */
-  if (AUTO.id) {
-    const cur = list.find((s) => s.id === AUTO.id)
-    if (cur) {
-      const quietFor = now - cur.mtime
-      const iAmLive = quietFor < LIVE_MS
-      if (iAmLive) AUTO.liveAt = cur.mtime
-      /* 多个会话同时活动时绝不跳；只有一个活动且我已安静太久才让位 */
-      if (iAmLive || quietFor < IDLE_MS) {
-        if (live.length > 1 && iAmLive) return findById(cur.id) || cur
-        if (iAmLive) return findById(cur.id) || cur
-        if (live.length >= 1) return findById(cur.id) || cur
-        return findById(cur.id) || cur
-      }
-    }
-    AUTO.id = null
-  }
-
-  /* 2) 没目标：挑一个。多会话并发时挑"最新开始活动的那一批里最早的那个"，
-        这样拿到手之后就不会因为另一个更活跃而立刻换人。 */
-  let pick = list[0]
-  if (live.length > 1) {
-    const byStart = live.slice().sort((a, b) => a.mtime - b.mtime)
-    pick = byStart[0]
-  }
-  const hit = findById(pick.id)
-  if (!hit) return null
-  AUTO.id = pick.id
-  AUTO.liveAt = pick.mtime
-  AUTO.since = now
-  return hit
-}
-
-/* 给状态页看：当前有几个会话在同时活动 */
-function followInfo() {
-  const list = listSessions(0)
-  const { live } = activeIds(list)
-  return {
-    auto: !CURRENT,
-    viewed: VIEWED.id && (Date.now() - VIEWED.at) < VIEWED_TTL ? VIEWED.id : null,
-    live: live.length,
-    locked: !CURRENT && live.length > 1,
-    following: AUTO.id || (CURRENT || null),
-    liveOnes: live.slice(0, 6).map((s) => ({ id: s.id, ws: s.ws, mtime: s.mtime })),
-  }
-}
 
 /* ---------------- 缓存 + 轮询 + 重放 ---------------- */
 /* 每个会话一套：状态缓存、解帧结果、增量折叠器，互不影响。
@@ -647,52 +391,6 @@ function setOrigin(o) { ORIGIN = String(o || '').replace(/\/+$/, '') }
    这里按 parentSession 找子会话，只折它自己（几百 KB 级，很轻），结果按 mtime+size 缓存。 */
 const CHILD_CACHE = new Map()
 
-function firstSessionEvent(file) {
-  try {
-    /* 只需要第一帧：读前 512KB 就够（一帧装不下时会退化成整文件） */
-    let buf
-    try {
-      const fd = fs.openSync(file, 'r')
-      const head = Buffer.alloc(Math.min(524288, fs.fstatSync(fd).size))
-      fs.readSync(fd, head, 0, head.length, 0)
-      fs.closeSync(fd)
-      buf = head
-    } catch (e) { buf = fs.readFileSync(file) }
-    let frames = zstdFrames(buf)
-    if (!frames.length) { buf = fs.readFileSync(file); frames = zstdFrames(buf) }
-    if (!frames.length) return null
-    const text = zstdDecompress(buf.slice(frames[0].start, frames[0].end)).toString('utf8')
-    const first = text.split('\n')[0]
-    return first ? JSON.parse(first) : null
-  } catch (e) { return null }
-}
-
-function childSessionsOf(parentId) {
-  if (!parentId) return []
-  const out = []
-  let dirs = []
-  try { dirs = fs.readdirSync(SESSIONS_ROOT) } catch (e) { return out }
-  for (const ws of dirs) {
-    const wsd = path.join(SESSIONS_ROOT, ws)
-    let ids = []
-    try { ids = fs.readdirSync(wsd) } catch (e) { continue }
-    for (const id of ids) {
-      if (id.startsWith('session-')) continue          /* 主会话 */
-      if (out.length >= 24) break
-      const dir = path.join(wsd, id)
-      let file = null
-      try { file = logFileOf(dir) } catch (e) { continue }
-      if (!file) continue
-      const ev = firstSessionEvent(file)
-      if (!ev) continue
-      const sd = ev.type === 'session' ? (ev.data || ev) : (ev.data || ev)
-      if (sd.parentSession !== parentId) continue
-      out.push({ id: sd.id || id, file, depth: sd.delegationDepth || 1, preset: sd.agentPreset || '', createdAt: sd.createdAt || 0 })
-    }
-  }
-  return out
-}
-
 function childStats(entry) {
   let st = null
   try { st = fs.statSync(entry.file) } catch (e) { return null }
@@ -778,7 +476,7 @@ function stateBody(c) {
   const body = c.state || { ok: false, error: c.error }
   /* 宿主解析出的会话身份（目录 id），页面用它统一 /calls /replay 的目标 */
   body.sessionKey = c.sessionId || ''
-  body.autoFollow = !CURRENT
+  body.autoFollow = !registry.current()
   try { body.follow = followInfo() } catch (e) { }
   /* 子智能体：派出去的分身（按 parentSession 关联，带缓存） */
   if (body.session && body.session.id) {
@@ -911,11 +609,10 @@ function handle(req, res) {
     /* 只收 uuid 形状，而且必须真的存在（页面 URL 里可能带的是工作区 id） */
     const exists = !!(raw && /^[0-9a-f][0-9a-f-]{7,}$/i.test(raw) && findById('session-' + raw))
     if (exists) {
-      VIEWED.id = 'session-' + raw
-      VIEWED.at = Date.now()
-      json({ ok: true, viewed: VIEWED.id })
+      registry.setViewed('session-' + raw)
+      json({ ok: true, viewed: registry.viewed().id })
     } else {
-      json({ ok: false, viewed: VIEWED.id, at: VIEWED.at })
+      json({ ok: false, viewed: registry.viewed().id, at: registry.viewed().at })
     }
     return
   }
@@ -1120,16 +817,16 @@ function handle(req, res) {
   }
   /* 会话列表：跨工作区，最近写盘的在前 */
   if (url === '/sessions') {
-    json({ sessions: listSessions(40), current: (refresh(false).state || {}).session || null, auto: !CURRENT })
+    json({ sessions: listSessions(40), current: (refresh(false).state || {}).session || null, auto: !registry.current() })
     return
   }
   /* 切换会话：?session=<id 或空=自动跟最新>（全局跟随入口，保留给壁纸/旧客户端）
      不再顺带停止重放 —— 重放由 /replay 按会话控制，避免窗口之间互相打断 */
   if (url === '/select') {
     const id = q.get('session') || ''
-    CURRENT = id ? 'session-' + id.replace(/^session-/, '') : null
+    registry.setCurrent(id)
     const c = refresh(true)
-    json({ ok: !!c.state, current: c.state ? c.state.session : null, auto: !CURRENT, error: c.error })
+    json({ ok: !!c.state, current: c.state ? c.state.session : null, auto: !registry.current(), error: c.error })
     return
   }
   if (url === '/' || url === '/index.html' || url === '/instrument.html') {
