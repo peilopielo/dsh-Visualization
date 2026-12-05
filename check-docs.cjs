@@ -34,6 +34,11 @@ for (const [group, files] of Object.entries(SIX)) {
 
 for (const base of PAIRS) {
   const en = base.replace(/\.md$/, '.en.md')
+  /* AGENTS 是本地私有配置：公开仓库的全新克隆里不存在，允许整体跳过 */
+  if (base === 'AGENTS.md' && !fs.existsSync(base) && !fs.existsSync(en)) {
+    console.log('· AGENTS 本地私有文件未检出，跳过')
+    continue
+  }
   if (!fs.existsSync(base) || !fs.existsSync(en)) { console.log('✗ 缺版本: ' + base); bad++; continue }
   const zhText = fs.readFileSync(base, 'utf8')
   const enText = fs.readFileSync(en, 'utf8')

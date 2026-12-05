@@ -17,3 +17,9 @@ node_modules/
 .DS_Store
 Thumbs.db
 *.log
+
+# AGENTS 协作文档：本地私有配置，不进仓库、不进 npm 包
+/AGENTS.md
+/AGENTS.en.md
+/AGENTS.codex.md
+/AGENTS.dsh.md

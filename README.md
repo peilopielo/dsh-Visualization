@@ -40,7 +40,6 @@ npm i dsh-visualization
 | 文档 | 给谁看 |
 |---|---|
 | **[GUIDE.md](GUIDE.md)** | 怎么用：怎么读环、每个控件、桌面壁纸、排错 |
-| **[AGENTS.md](AGENTS.md)** | 怎么改：文件地图、构建规则、数据流、发布流程、踩过的坑 |
 | **[FAQ.md](FAQ.md)** | 为什么不用 OSI 许可、隐私、限制 |
 
 **环境要求**：宿主 Node ≥ 22.15（会话日志是 zstd 压缩的）。

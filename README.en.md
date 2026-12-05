@@ -44,7 +44,6 @@ More: [GUIDE.md §8](GUIDE.en.md#8-as-a-desktop-wallpaper).
 | Document | For |
 |---|---|
 | **[GUIDE.en.md](GUIDE.en.md)** | Using it: reading the rings, every control, wallpapers, troubleshooting |
-| **[AGENTS.en.md](AGENTS.en.md)** | Changing it: file map, build rules, data flow, release flow, known traps |
 | **[FAQ.en.md](FAQ.en.md)** | Why the license is non-OSI, privacy, limits |
 
 **Requirements**: Node ≥ 22.15 in the host (the session log is zstd-compressed).

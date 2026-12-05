@@ -2,8 +2,7 @@
 
 # FAQ
 
-Only the "why" questions. For usage see [GUIDE.en.md](GUIDE.en.md); for changing the code see
-[AGENTS.en.md](AGENTS.en.md).
+Only the "why" questions. For usage see [GUIDE.en.md](GUIDE.en.md).
 
 ## Why is the license not OSI-approved?
 

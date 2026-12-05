@@ -2,7 +2,7 @@
 
 # FAQ
 
-只回答"为什么"，操作类问题在 [GUIDE.md](GUIDE.md)，改代码在 [AGENTS.md](AGENTS.md)。
+只回答"为什么"，操作类问题在 [GUIDE.md](GUIDE.md)。
 
 ## 为什么不用 OSI 许可？
 
