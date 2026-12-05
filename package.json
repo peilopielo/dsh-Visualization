@@ -76,8 +76,8 @@
   },
   "scripts": {
     "build": "node build.cjs",
-    "test": "node --test --test-force-exit --test-concurrency=1 test/modules.test.cjs test/session-registry.test.cjs test/session-store.test.cjs test/fold.test.cjs test/notify.test.cjs test/notifier.test.cjs test/session-isolation.test.cjs test/window-isolation.test.cjs test/shot.test.cjs test/frontend.test.cjs test/frontend-window.test.cjs",
-    "test:host": "node --test --test-concurrency=1 test/modules.test.cjs test/session-registry.test.cjs test/session-store.test.cjs test/fold.test.cjs test/notify.test.cjs test/notifier.test.cjs test/session-isolation.test.cjs test/window-isolation.test.cjs",
+    "test": "node --test --test-force-exit --test-concurrency=1 test/architecture.test.cjs test/host-contract.test.cjs test/modules.test.cjs test/session-registry.test.cjs test/session-store.test.cjs test/fold.test.cjs test/notify.test.cjs test/notifier.test.cjs test/session-isolation.test.cjs test/window-isolation.test.cjs test/shot.test.cjs test/frontend.test.cjs test/frontend-window.test.cjs",
+    "test:host": "node --test --test-concurrency=1 test/architecture.test.cjs test/host-contract.test.cjs test/modules.test.cjs test/session-registry.test.cjs test/session-store.test.cjs test/fold.test.cjs test/notify.test.cjs test/notifier.test.cjs test/session-isolation.test.cjs test/window-isolation.test.cjs",
     "test:http": "node --test test/http.test.cjs",
     "test:frontend": "node --test --test-force-exit --test-concurrency=1 test/frontend.test.cjs test/frontend-window.test.cjs"
   },
