@@ -17,12 +17,14 @@ const SRC = path.join(ROOT, 'standalone', 'instrument.html')
 const OUT = path.join(ROOT, 'web', 'index.html')
 const BUILD = path.join(ROOT, 'build.cjs')
 
-test('standalone 页面引用两个前端模块', function () {
+test('standalone 页面引用三个前端模块', function () {
   const src = fs.readFileSync(SRC, 'utf8')
   assert.match(src, /<script src="modules\/format\.js"><\/script>/)
   assert.match(src, /<script src="modules\/data-channel\.js"><\/script>/)
+  assert.match(src, /<script src="modules\/canvas-renderer\.js"><\/script>/)
   assert.ok(fs.existsSync(path.join(ROOT, 'standalone', 'modules', 'format.js')))
   assert.ok(fs.existsSync(path.join(ROOT, 'standalone', 'modules', 'data-channel.js')))
+  assert.ok(fs.existsSync(path.join(ROOT, 'standalone', 'modules', 'canvas-renderer.js')))
 })
 
 test('build 内联语言包与模块，产物为单文件且接口相对', function () {
@@ -32,9 +34,12 @@ test('build 内联语言包与模块，产物为单文件且接口相对', funct
   assert.strictEqual((html.match(/<script[^>]+src="/g) || []).length, 0, '构建产物不应再有外链脚本')
   assert.match(html, /DSHVizFormat/)
   assert.match(html, /DSHVizData/)
+  assert.match(html, /DSHVizRenderer/)
   assert.match(html, /function createDataChannel/)
+  assert.match(html, /function createCanvasRenderer/)
   assert.match(html, /modules\/format\.js/)
   assert.match(html, /modules\/data-channel\.js/)
+  assert.match(html, /modules\/canvas-renderer\.js/)
 
   for (const ep of ['sessions', 'state', 'savehtml']) {
     assert.ok(html.indexOf("'/" + ep + "'") < 0, '接口 ' + ep + ' 应改成相对路径')
@@ -75,10 +80,12 @@ test('模块缺失时构建失败，且不覆盖上一次有效产物', function
       '失败时不能破坏上一次有效产物')
 
     /* 补齐模块后应成功覆盖 */
-    fs.copyFileSync(
-      path.join(ROOT, 'standalone', 'modules', 'data-channel.js'),
-      path.join(tmp, 'standalone', 'modules', 'data-channel.js')
-    )
+    for (const m of ['data-channel.js', 'canvas-renderer.js']) {
+      fs.copyFileSync(
+        path.join(ROOT, 'standalone', 'modules', m),
+        path.join(tmp, 'standalone', 'modules', m)
+      )
+    }
     r = spawnSync(process.execPath, [path.join(tmp, 'build.cjs')], { cwd: tmp, encoding: 'utf8' })
     assert.strictEqual(r.status, 0, '模块齐全后应构建成功：' + String(r.stderr || ''))
     const html = fs.readFileSync(path.join(tmp, 'web', 'index.html'), 'utf8')
